@@ -22,8 +22,16 @@ def test_format_paise_for_speech():
     assert format_paise_for_speech(101) == "1 rupee and 1 paisa"
 
 
-def test_voice_agent_imports_cleanly():
+def test_voice_agent_imports_cleanly(monkeypatch):
+    from livekit.agents import llm
+
     import voice.agent as agent_mod
 
     assert hasattr(agent_mod, "TravelBookingAgent")
     assert hasattr(agent_mod, "entrypoint")
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    adapter = agent_mod._build_llm()
+    assert isinstance(adapter, llm.FallbackAdapter)

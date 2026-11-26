@@ -56,6 +56,7 @@ async def test_rule_of_three_distinct_archetypes_and_spoken_summary(db):
         assert len(opt.spoken_summary.split()) < 35
         assert opt.tradeoff_vs_cheapest
         assert ".00" not in opt.spoken_summary
+        assert (" AM" in opt.spoken_summary) or (" PM" in opt.spoken_summary)
 
 
 @pytest.mark.asyncio

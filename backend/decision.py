@@ -239,6 +239,14 @@ def _build_tradeoff(
     return f"Upgraded experience for {diff_str} more"
 
 
+def _format_hour_ampm(hour_float: float) -> str:
+    total_mins = int(round(hour_float * 60)) % (24 * 60)
+    hh24, mm = divmod(total_mins, 60)
+    period = "AM" if hh24 < 12 else "PM"
+    hh12 = hh24 % 12 or 12
+    return f"{hh12}:{mm:02d} {period}"
+
+
 def _build_spoken_summary(opt: dict[str, Any], archetype: str, category: str) -> str:
     label = archetype.replace("_", " ").title()
     price_str = _format_rupees(opt["_total_price_paise"])
@@ -248,7 +256,13 @@ def _build_spoken_summary(opt: dict[str, Any], archetype: str, category: str) ->
     if category == "FLIGHT":
         stops_text = "non-stop" if opt["stops"] == 0 else f"{opt['stops']}-stop"
         hrs, mins = divmod(opt["duration_mins"], 60)
-        summary = f"{label}: {opt['title']}, {stops_text}, {hrs}h {mins}m, {price_str}, {fee_text}."
+        dep_time = _format_hour_ampm(float(opt["departure_hour"]))
+        flight_name = (
+            f"{opt['airline']} {opt['flight_number']}"
+            if "airline" in opt and "flight_number" in opt
+            else opt["title"]
+        )
+        summary = f"{label}: {flight_name} at {dep_time}, {stops_text}, {hrs}h {mins}m, {price_str}, {fee_text}."
     elif category == "HOTEL":
         summary = (
             f"{label}: {opt['title']}, {opt['rating']:.1f} stars, "

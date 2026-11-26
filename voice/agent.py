@@ -6,7 +6,7 @@ import logging
 import os
 
 from dotenv import load_dotenv
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, mcp
+from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, llm, mcp
 from livekit.plugins import deepgram, google, groq, silero
 
 from voice.prompts import DEEPGRAM_KEYTERMS, SYSTEM_PROMPT
@@ -25,7 +25,16 @@ class TravelBookingAgent(Agent):
 
 def _build_llm():
     provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
-    if provider == "gemini":
+    has_groq = bool(os.getenv("GROQ_API_KEY", "").strip())
+    has_google = bool(os.getenv("GOOGLE_API_KEY", "").strip())
+
+    if has_groq and has_google:
+        groq_llm = groq.LLM(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
+        gemini_llm = google.LLM(model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+        ordered = [gemini_llm, groq_llm] if provider == "gemini" else [groq_llm, gemini_llm]
+        return llm.FallbackAdapter(ordered)
+
+    if provider == "gemini" or (has_google and not has_groq):
         return google.LLM(model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
     return groq.LLM(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
 
