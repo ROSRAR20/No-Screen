@@ -1,0 +1,469 @@
+"""Append-only paisa ledger engine and Hamilton split allocator."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import aiosqlite
+
+from backend.db import begin_immediate
+
+
+class LedgerError(Exception):
+    """Base exception for ledger domain errors."""
+
+
+class BudgetExceededError(LedgerError):
+    """Raised when an operation would exceed available trip budget."""
+
+
+class StaleVersionError(LedgerError):
+    """Raised when expected_version does not match trips.itinerary_version."""
+
+
+class HoldExpiredError(LedgerError):
+    """Raised when committing a hold whose hold_expires_at has passed."""
+
+
+class IdempotencyConflictError(LedgerError):
+    """Raised when an idempotency_key is reused for a different operation or target."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _mint_pnr(trip_id: str, item_id: str, category: str) -> str:
+    digest = hashlib.sha256(f"{trip_id}:{item_id}".encode("utf-8")).hexdigest()
+    code = int(digest[:8], 16) % 10000
+    return f"HIPB-{category[:3].upper()}-{code:04d}"
+
+
+async def _fetch_trip(db: aiosqlite.Connection, trip_id: str) -> dict[str, Any]:
+    async with db.execute(
+        "SELECT trip_id, destination, budget_paise, itinerary_version, created_at "
+        "FROM trips WHERE trip_id = ?",
+        (trip_id,),
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        raise LedgerError(f"Trip not found: {trip_id}")
+    return dict(row)
+
+
+async def _fetch_item(db: aiosqlite.Connection, trip_id: str, item_id: str) -> dict[str, Any]:
+    async with db.execute(
+        "SELECT item_id, trip_id, category, title, status, price_paise, "
+        "cancel_fee_bps, start_iso, end_iso, pnr, hold_expires_at, metadata_json "
+        "FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
+        (item_id, trip_id),
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        raise LedgerError(f"Item {item_id} not found for trip {trip_id}")
+    return dict(row)
+
+
+async def _check_idempotency(
+    db: aiosqlite.Connection,
+    keys: tuple[str, ...],
+    expected_trip_id: str,
+    expected_item_id: str | None,
+    expected_types: tuple[str, ...],
+) -> bool:
+    """Return True if all keys already exist for the exact same operation; raise on conflict."""
+    placeholders = ",".join("?" for _ in keys)
+    async with db.execute(
+        f"SELECT trip_id, item_id, entry_type FROM ledger_entries "
+        f"WHERE idempotency_key IN ({placeholders})",
+        keys,
+    ) as cursor:
+        rows = await cursor.fetchall()
+
+    if not rows:
+        return False
+
+    if len(rows) != len(keys):
+        raise IdempotencyConflictError("Idempotency key partially matches an existing operation")
+
+    for row in rows:
+        if (
+            row["trip_id"] != expected_trip_id
+            or row["item_id"] != expected_item_id
+            or row["entry_type"] not in expected_types
+        ):
+            raise IdempotencyConflictError(
+                "Idempotency key reused for a different trip, item, or operation"
+            )
+    return True
+
+
+async def get_ledger_summary(db: aiosqlite.Connection, trip_id: str) -> dict[str, Any]:
+    """Compute trip budget, holds, commitments, fees, and availability from ledger_entries."""
+    await _fetch_trip(db, trip_id)
+
+    async with db.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN entry_type IN ('BUDGET_INIT', 'BUDGET_ADJUST') THEN amount_paise ELSE 0 END), 0) AS budget_paise,
+            COALESCE(SUM(CASE WHEN entry_type = 'HOLD' THEN amount_paise ELSE 0 END), 0) AS total_holds_paise,
+            COALESCE(SUM(CASE WHEN entry_type = 'HOLD_RELEASE' THEN amount_paise ELSE 0 END), 0) AS total_hold_releases_paise,
+            COALESCE(SUM(CASE WHEN entry_type IN ('BOOK_DEBIT', 'MODIFY_DEBIT', 'CANCEL_FEE') THEN amount_paise ELSE 0 END), 0) AS gross_debits_paise,
+            COALESCE(SUM(CASE WHEN entry_type IN ('MODIFY_REFUND', 'CANCEL_REFUND') THEN amount_paise ELSE 0 END), 0) AS total_refunds_paise,
+            COALESCE(SUM(CASE WHEN entry_type = 'CANCEL_FEE' THEN amount_paise ELSE 0 END), 0) AS total_fees_paise
+        FROM ledger_entries
+        WHERE trip_id = ?
+        """,
+        (trip_id,),
+    ) as cursor:
+        row = await cursor.fetchone()
+
+    budget_paise = int(row["budget_paise"])
+    active_holds_paise = int(row["total_holds_paise"]) - int(row["total_hold_releases_paise"])
+    net_committed_paise = int(row["gross_debits_paise"]) - int(row["total_refunds_paise"])
+    total_fees_paise = int(row["total_fees_paise"])
+    available_paise = budget_paise - net_committed_paise - active_holds_paise
+
+    assert active_holds_paise >= 0, f"active_holds_paise invariant violated: {active_holds_paise}"
+    assert available_paise >= 0, f"available_paise invariant violated: {available_paise}"
+    assert budget_paise == net_committed_paise + active_holds_paise + available_paise, (
+        "ledger conservation invariant violated"
+    )
+
+    return {
+        "trip_id": trip_id,
+        "budget_paise": budget_paise,
+        "active_holds_paise": active_holds_paise,
+        "net_committed_paise": net_committed_paise,
+        "total_fees_paise": total_fees_paise,
+        "available_paise": available_paise,
+    }
+
+
+async def create_trip(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    destination: str,
+    budget_paise: int,
+    idempotency_key: str,
+) -> dict[str, Any]:
+    """Create a new trip and record its initial BUDGET_INIT ledger entry."""
+    if budget_paise < 0:
+        raise LedgerError("budget_paise must be non-negative")
+
+    now_iso = _utc_now().isoformat()
+    async with begin_immediate(db):
+        already_exists = await _check_idempotency(
+            db,
+            (idempotency_key,),
+            expected_trip_id=trip_id,
+            expected_item_id=None,
+            expected_types=("BUDGET_INIT",),
+        )
+        if not already_exists:
+            await db.execute(
+                "INSERT INTO trips (trip_id, destination, budget_paise, itinerary_version, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (trip_id, destination, budget_paise, now_iso),
+            )
+            await db.execute(
+                "INSERT INTO ledger_entries "
+                "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                "VALUES (?, NULL, ?, 'BUDGET_INIT', ?, 'Initial trip budget', ?)",
+                (trip_id, idempotency_key, budget_paise, now_iso),
+            )
+
+    trip = await _fetch_trip(db, trip_id)
+    summary = await get_ledger_summary(db, trip_id)
+    return {**trip, "ledger": summary}
+
+
+async def hold_item(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    item_id: str,
+    category: str,
+    title: str,
+    price_paise: int,
+    cancel_fee_bps: int,
+    start_iso: str,
+    end_iso: str,
+    ttl_seconds: int,
+    idempotency_key: str,
+    expected_version: int,
+) -> dict[str, Any]:
+    """Place a temporary hold on an itinerary item if budget and version allow."""
+    if price_paise < 0:
+        raise LedgerError("price_paise must be non-negative")
+
+    now_dt = _utc_now()
+    now_iso = now_dt.isoformat()
+    expires_iso = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
+
+    async with begin_immediate(db):
+        already_exists = await _check_idempotency(
+            db,
+            (idempotency_key,),
+            expected_trip_id=trip_id,
+            expected_item_id=item_id,
+            expected_types=("HOLD",),
+        )
+        if not already_exists:
+            trip = await _fetch_trip(db, trip_id)
+            if trip["itinerary_version"] != expected_version:
+                raise StaleVersionError(
+                    f"Expected version {expected_version}, current is {trip['itinerary_version']}"
+                )
+
+            summary = await get_ledger_summary(db, trip_id)
+            if price_paise > summary["available_paise"]:
+                raise BudgetExceededError(
+                    f"Item price {price_paise} exceeds available {summary['available_paise']}"
+                )
+
+            await db.execute(
+                "INSERT INTO itinerary_items "
+                "(item_id, trip_id, category, title, status, price_paise, cancel_fee_bps, "
+                "start_iso, end_iso, pnr, hold_expires_at, metadata_json) "
+                "VALUES (?, ?, ?, ?, 'HELD', ?, ?, ?, ?, NULL, ?, '{}')",
+                (
+                    item_id,
+                    trip_id,
+                    category,
+                    title,
+                    price_paise,
+                    cancel_fee_bps,
+                    start_iso,
+                    end_iso,
+                    expires_iso,
+                ),
+            )
+            await db.execute(
+                "INSERT INTO ledger_entries "
+                "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                "VALUES (?, ?, ?, 'HOLD', ?, ?, ?)",
+                (trip_id, item_id, idempotency_key, price_paise, f"Hold {title}", now_iso),
+            )
+            await db.execute(
+                "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
+                (trip_id,),
+            )
+
+    item = await _fetch_item(db, trip_id, item_id)
+    trip = await _fetch_trip(db, trip_id)
+    summary = await get_ledger_summary(db, trip_id)
+    return {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+
+
+async def commit_hold(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    item_id: str,
+    idempotency_key: str,
+    expected_version: int,
+) -> dict[str, Any]:
+    """Confirm a HELD item, minting a deterministic PNR and posting HOLD_RELEASE + BOOK_DEBIT."""
+    release_key = f"{idempotency_key}:HOLD_RELEASE"
+    debit_key = f"{idempotency_key}:BOOK_DEBIT"
+    now_dt = _utc_now()
+    now_iso = now_dt.isoformat()
+
+    expired_error: HoldExpiredError | None = None
+
+    async with begin_immediate(db):
+        already_exists = await _check_idempotency(
+            db,
+            (release_key, debit_key),
+            expected_trip_id=trip_id,
+            expected_item_id=item_id,
+            expected_types=("HOLD_RELEASE", "BOOK_DEBIT"),
+        )
+        if not already_exists:
+            trip = await _fetch_trip(db, trip_id)
+            if trip["itinerary_version"] != expected_version:
+                raise StaleVersionError(
+                    f"Expected version {expected_version}, current is {trip['itinerary_version']}"
+                )
+
+            item = await _fetch_item(db, trip_id, item_id)
+            if item["status"] != "HELD":
+                raise LedgerError(
+                    f"Cannot commit item {item_id} with status {item['status']}"
+                )
+
+            expires_at = item["hold_expires_at"]
+            if expires_at is None or now_dt >= datetime.fromisoformat(expires_at):
+                await db.execute(
+                    "UPDATE itinerary_items SET status = 'EXPIRED' WHERE item_id = ?",
+                    (item_id,),
+                )
+                await db.execute(
+                    "INSERT INTO ledger_entries "
+                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                    "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
+                    (
+                        trip_id,
+                        item_id,
+                        f"{idempotency_key}:EXPIRED_RELEASE",
+                        item["price_paise"],
+                        f"Expired hold release for {item_id}",
+                        now_iso,
+                    ),
+                )
+                expired_error = HoldExpiredError(
+                    f"Hold for item {item_id} expired at {expires_at}"
+                )
+            else:
+                pnr = _mint_pnr(trip_id, item_id, item["category"])
+                await db.execute(
+                    "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ?",
+                    (pnr, item_id),
+                )
+                await db.execute(
+                    "INSERT INTO ledger_entries "
+                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                    "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
+                    (
+                        trip_id,
+                        item_id,
+                        release_key,
+                        item["price_paise"],
+                        f"Release hold for {item_id}",
+                        now_iso,
+                    ),
+                )
+                await db.execute(
+                    "INSERT INTO ledger_entries "
+                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                    "VALUES (?, ?, ?, 'BOOK_DEBIT', ?, ?, ?)",
+                    (
+                        trip_id,
+                        item_id,
+                        debit_key,
+                        item["price_paise"],
+                        f"Confirm booking {pnr}",
+                        now_iso,
+                    ),
+                )
+                await db.execute(
+                    "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
+                    (trip_id,),
+                )
+
+    if expired_error is not None:
+        raise expired_error
+
+    item = await _fetch_item(db, trip_id, item_id)
+    trip = await _fetch_trip(db, trip_id)
+    summary = await get_ledger_summary(db, trip_id)
+    return {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+
+
+async def cancel_item(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    item_id: str,
+    idempotency_key: str,
+    expected_version: int,
+) -> dict[str, Any]:
+    """Cancel a CONFIRMED or MODIFIED item, posting paired CANCEL_REFUND and CANCEL_FEE entries."""
+    refund_key = f"{idempotency_key}:CANCEL_REFUND"
+    fee_key = f"{idempotency_key}:CANCEL_FEE"
+    now_iso = _utc_now().isoformat()
+
+    async with begin_immediate(db):
+        already_exists = await _check_idempotency(
+            db,
+            (refund_key, fee_key),
+            expected_trip_id=trip_id,
+            expected_item_id=item_id,
+            expected_types=("CANCEL_REFUND", "CANCEL_FEE"),
+        )
+        if not already_exists:
+            trip = await _fetch_trip(db, trip_id)
+            if trip["itinerary_version"] != expected_version:
+                raise StaleVersionError(
+                    f"Expected version {expected_version}, current is {trip['itinerary_version']}"
+                )
+
+            item = await _fetch_item(db, trip_id, item_id)
+            if item["status"] not in ("CONFIRMED", "MODIFIED"):
+                raise LedgerError(
+                    f"Cannot cancel item {item_id} with status {item['status']}"
+                )
+
+            price_paise = int(item["price_paise"])
+            cancel_fee_bps = int(item["cancel_fee_bps"])
+            fee_paise = (price_paise * cancel_fee_bps + 5000) // 10000
+
+            await db.execute(
+                "UPDATE itinerary_items SET status = 'CANCELLED' WHERE item_id = ?",
+                (item_id,),
+            )
+            await db.execute(
+                "INSERT INTO ledger_entries "
+                "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                "VALUES (?, ?, ?, 'CANCEL_REFUND', ?, ?, ?)",
+                (
+                    trip_id,
+                    item_id,
+                    refund_key,
+                    price_paise,
+                    f"Full refund on cancel of {item_id}",
+                    now_iso,
+                ),
+            )
+            await db.execute(
+                "INSERT INTO ledger_entries "
+                "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                "VALUES (?, ?, ?, 'CANCEL_FEE', ?, ?, ?)",
+                (
+                    trip_id,
+                    item_id,
+                    fee_key,
+                    fee_paise,
+                    f"Cancellation fee ({cancel_fee_bps} bps) for {item_id}",
+                    now_iso,
+                ),
+            )
+            await db.execute(
+                "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
+                (trip_id,),
+            )
+
+    item = await _fetch_item(db, trip_id, item_id)
+    trip = await _fetch_trip(db, trip_id)
+    summary = await get_ledger_summary(db, trip_id)
+    return {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+
+
+def hamilton_split(total_paise: int, weights: dict[str, int]) -> dict[str, int]:
+    """Allocate total_paise across travelers using Largest-Remainder (Hamilton) method."""
+    if total_paise < 0:
+        raise ValueError("total_paise must be non-negative")
+    if not weights:
+        raise ValueError("weights must not be empty")
+    if any(w < 0 for w in weights.values()):
+        raise ValueError("weights must be non-negative")
+
+    total_weight = sum(weights.values())
+    if total_weight <= 0:
+        raise ValueError("sum of weights must be positive")
+
+    result: dict[str, int] = {}
+    remainders: dict[str, int] = {}
+
+    for traveler_id, weight in weights.items():
+        numerator = total_paise * weight
+        result[traveler_id] = numerator // total_weight
+        remainders[traveler_id] = numerator % total_weight
+
+    leftover = total_paise - sum(result.values())
+    ordered_ids = sorted(weights.keys(), key=lambda tid: (-remainders[tid], tid))
+    for tid in ordered_ids[:leftover]:
+        result[tid] += 1
+
+    assert sum(result.values()) == total_paise
+    return result
