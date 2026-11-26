@@ -1,0 +1,236 @@
+"""Async pytest suite for the Rule-of-Three decision engine and rejection notes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+
+from backend.catalog import get_flights, get_hotels
+from backend.db import init_db
+from backend.decision import (
+    NoFeasibleOptionsError,
+    get_rejection_notes,
+    record_rejection_note,
+    search_top_three_options,
+)
+from backend.ledger import commit_hold, create_trip, hold_item
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path: Path):
+    """Create a temporary file-backed SQLite database (WAL mode enabled)."""
+    db_file = tmp_path / "test_decision.sqlite3"
+    conn = await init_db(db_file)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_rule_of_three_distinct_archetypes_and_spoken_summary(db):
+    """Rule-of-Three returns <= 3 distinct archetypes with <35 word spoken summaries."""
+    await create_trip(db, "trip-r3", "Goa", 5_000_000, "init-r3")
+
+    res = await search_top_three_options(
+        db,
+        trip_id="trip-r3",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+        travelers_count=2,
+        prefer_nonstop=True,
+    )
+
+    assert res.screened_count >= 10
+    assert len(res.options) == 3
+    option_ids = [o.option_id for o in res.options]
+    assert len(set(option_ids)) == 3
+    assert [o.archetype for o in res.options] == ["best_value", "balanced", "convenience"]
+
+    for opt in res.options:
+        assert len(opt.spoken_summary.split()) < 35
+        assert opt.tradeoff_vs_cheapest
+        assert ".00" not in opt.spoken_summary
+
+
+@pytest.mark.asyncio
+async def test_budget_ceiling_and_shortfall_paise(db):
+    """Options above available_paise are filtered; zero survivors raises NoFeasibleOptionsError with exact shortfall."""
+    # Cheapest BLR->GOA flight is 420,000 * 0.78 = 327,600 paise
+    flights = get_flights("Goa", origin="BLR")
+    cheapest_flight = min(f["price_paise"] for f in flights)
+
+    # Set budget 10,000 paise below cheapest flight
+    budget = cheapest_flight - 10_000
+    await create_trip(db, "trip-low", "Goa", budget, "init-low")
+
+    with pytest.raises(NoFeasibleOptionsError) as exc_info:
+        await search_top_three_options(
+            db,
+            trip_id="trip-low",
+            category="FLIGHT",
+            destination="Goa",
+            origin="BLR",
+            start_iso="2026-12-10T00:00:00+05:30",
+            end_iso="2026-12-10T23:59:00+05:30",
+        )
+
+    assert exc_info.value.shortfall_paise == 10_000
+    assert exc_info.value.screened_count == len(flights)
+    assert any("exceeded remaining budget" in reason for reason in exc_info.value.dropped_reasons)
+
+
+@pytest.mark.asyncio
+async def test_persistent_hard_filter_rejection_notes(db):
+    """Persistent hard_filter notes exclude matching flights and hostels across searches."""
+    await create_trip(db, "trip-rej", "Goa", 5_000_000, "init-rej")
+
+    await record_rejection_note(
+        db,
+        trip_id="trip-rej",
+        category="FLIGHT",
+        constraint_type="hard_filter",
+        field="departure_hour",
+        operator="gte",
+        value=8.0,
+        raw_quote="no flights before 8 AM",
+    )
+    await record_rejection_note(
+        db,
+        trip_id="trip-rej",
+        category="HOTEL",
+        constraint_type="hard_filter",
+        field="property_type",
+        operator="neq",
+        value="hostel",
+        raw_quote="no hostels",
+    )
+
+    flight_notes = await get_rejection_notes(db, "trip-rej", "FLIGHT")
+    assert len(flight_notes) == 1
+    assert flight_notes[0]["raw_quote"] == "no flights before 8 AM"
+
+    flight_res = await search_top_three_options(
+        db,
+        trip_id="trip-rej",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+    )
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    for opt in flight_res.options:
+        assert flights_by_id[opt.option_id]["departure_hour"] >= 8.0
+    assert "no flights before 8 AM" in flight_res.honored_rejection_notes
+    assert any("no flights before 8 AM" in s for s in flight_res.dropped_summary)
+
+    hotel_res = await search_top_three_options(
+        db,
+        trip_id="trip-rej",
+        category="HOTEL",
+        destination="Goa",
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        nights=2,
+    )
+    hotels_by_id = {h["option_id"]: h for h in get_hotels("Goa")}
+    for opt in hotel_res.options:
+        assert hotels_by_id[opt.option_id]["property_type"] != "hostel"
+    assert "no hostels" in hotel_res.honored_rejection_notes
+
+
+@pytest.mark.asyncio
+async def test_soft_penalty_lowers_balanced_score_without_excluding(db):
+    """soft_penalty lowers an option's balanced score without hard-filtering it."""
+    await create_trip(db, "trip-soft", "Jaipur", 5_000_000, "init-soft")
+
+    baseline = await search_top_three_options(
+        db,
+        trip_id="trip-soft",
+        category="HOTEL",
+        destination="Jaipur",
+        start_iso="2026-12-12T14:00:00+05:30",
+        end_iso="2026-12-14T11:00:00+05:30",
+        nights=2,
+    )
+    baseline_balanced = next(o for o in baseline.options if o.archetype == "balanced")
+
+    # Penalize hotels without a pool (baseline balanced hotel is typically boutique without pool)
+    await record_rejection_note(
+        db,
+        trip_id="trip-soft",
+        category="HOTEL",
+        constraint_type="soft_penalty",
+        field="amenities",
+        operator="contains",
+        value="pool",
+        raw_quote="prefer a hotel with a pool",
+    )
+
+    penalized = await search_top_three_options(
+        db,
+        trip_id="trip-soft",
+        category="HOTEL",
+        destination="Jaipur",
+        start_iso="2026-12-12T14:00:00+05:30",
+        end_iso="2026-12-14T11:00:00+05:30",
+        nights=2,
+    )
+    penalized_balanced = next(o for o in penalized.options if o.archetype == "balanced")
+    hotels_by_id = {h["option_id"]: h for h in get_hotels("Jaipur")}
+
+    assert "prefer a hotel with a pool" in penalized.honored_rejection_notes
+    # Cheapest option (no pool) is NOT hard-excluded
+    assert penalized.options[0].option_id == baseline.options[0].option_id
+    # Balanced pick shifts to an option with a pool
+    assert "pool" in hotels_by_id[penalized_balanced.option_id]["amenities"]
+    assert penalized_balanced.option_id != baseline_balanced.option_id
+
+
+@pytest.mark.asyncio
+async def test_activity_time_overlap_filter(db):
+    """Activities overlapping an already-confirmed activity in itinerary_items are excluded."""
+    await create_trip(db, "trip-act", "Kochi", 3_000_000, "init-act")
+
+    # Book an activity from 09:00 to 12:30 on 2026-12-15
+    await hold_item(
+        db,
+        trip_id="trip-act",
+        item_id="booked-act-1",
+        category="ACTIVITY",
+        title="Existing Morning Tour",
+        price_paise=100_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-15T09:00:00+05:30",
+        end_iso="2026-12-15T12:30:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-act-1",
+        expected_version=1,
+    )
+    await commit_hold(
+        db,
+        trip_id="trip-act",
+        item_id="booked-act-1",
+        idempotency_key="commit-act-1",
+        expected_version=2,
+    )
+
+    res = await search_top_three_options(
+        db,
+        trip_id="trip-act",
+        category="ACTIVITY",
+        destination="Kochi",
+        start_iso="2026-12-15T00:00:00+05:30",
+        end_iso="2026-12-15T23:59:00+05:30",
+    )
+
+    assert any("overlapped existing itinerary" in s for s in res.dropped_summary)
+    # None of the overlapping morning activities (08:00-11:00, 09:00-11:00, 10:00-13:30, 11:30-14:00) should be returned
+    returned_ids = {o.option_id for o in res.options}
+    assert returned_ids.isdisjoint({"ACT-COK-01", "ACT-COK-02", "ACT-COK-03", "ACT-COK-06"})

@@ -1,0 +1,441 @@
+"""Rule-of-Three decision engine and persistent rejection notes."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
+
+import aiosqlite
+from pydantic import BaseModel, Field
+
+from backend.catalog import get_catalog_options
+from backend.db import begin_immediate
+from backend.ledger import get_ledger_summary
+
+SUPPORTED_OPERATORS = ("gt", "gte", "lt", "lte", "eq", "neq", "not_in", "contains")
+SUPPORTED_CONSTRAINT_TYPES = ("hard_filter", "soft_penalty")
+
+
+class NoFeasibleOptionsError(Exception):
+    """Raised when zero catalog options survive budget, rejection notes, and overlap filters."""
+
+    def __init__(
+        self,
+        message: str,
+        screened_count: int = 0,
+        dropped_reasons: list[str] | None = None,
+        shortfall_paise: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.screened_count = screened_count
+        self.dropped_reasons = dropped_reasons or []
+        self.shortfall_paise = shortfall_paise
+
+
+class RankedOption(BaseModel):
+    archetype: Literal["best_value", "balanced", "convenience"]
+    option_id: str
+    title: str
+    total_price_paise: int
+    cancel_fee_bps: int
+    tradeoff_vs_cheapest: str
+    spoken_summary: str
+
+
+class RuleOfThreeResult(BaseModel):
+    options: list[RankedOption] = Field(default_factory=list, max_length=3)
+    screened_count: int
+    dropped_summary: list[str] = Field(default_factory=list)
+    honored_rejection_notes: list[str] = Field(default_factory=list)
+
+
+def _format_rupees(paise: int) -> str:
+    if paise % 100 == 0:
+        return f"₹{paise // 100:,}"
+    return f"₹{paise / 100:,.2f}"
+
+
+def _matches_constraint(item: dict[str, Any], field: str, operator: str, target: Any) -> bool:
+    """Return True if item satisfies the constraint (i.e. passes hard_filter / avoids soft_penalty)."""
+    if field not in item:
+        return True
+    val = item[field]
+    if operator == "gt":
+        return val > target
+    if operator == "gte":
+        return val >= target
+    if operator == "lt":
+        return val < target
+    if operator == "lte":
+        return val <= target
+    if operator == "eq":
+        return val == target
+    if operator == "neq":
+        return val != target
+    if operator == "not_in":
+        return val not in target
+    if operator == "contains":
+        if isinstance(val, (list, tuple, set, str)):
+            return target in val
+        return False
+    raise ValueError(f"Unsupported operator: {operator}")
+
+
+async def record_rejection_note(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    category: str,
+    constraint_type: str,
+    field: str,
+    operator: str,
+    value: Any,
+    raw_quote: str,
+) -> dict[str, Any]:
+    """Persist a user preference/rejection constraint into rejection_notes."""
+    if constraint_type not in SUPPORTED_CONSTRAINT_TYPES:
+        raise ValueError(f"Invalid constraint_type: {constraint_type}")
+    if operator not in SUPPORTED_OPERATORS:
+        raise ValueError(f"Invalid operator: {operator}")
+
+    cat = category.strip().upper()
+    value_json = json.dumps(value)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    async with begin_immediate(db):
+        cursor = await db.execute(
+            "INSERT INTO rejection_notes "
+            "(trip_id, category, constraint_type, field, operator, value_json, raw_quote, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (trip_id, cat, constraint_type, field, operator, value_json, raw_quote, now_iso),
+        )
+        note_id = cursor.lastrowid
+
+    async with db.execute(
+        "SELECT note_id, trip_id, category, constraint_type, field, operator, "
+        "value_json, raw_quote, created_at FROM rejection_notes WHERE note_id = ?",
+        (note_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    result = dict(row)
+    result["value"] = json.loads(result["value_json"])
+    return result
+
+
+async def get_rejection_notes(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    category: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch active rejection notes for a trip (optionally filtered by category or ALL)."""
+    if category is not None:
+        cat = category.strip().upper()
+        query = (
+            "SELECT note_id, trip_id, category, constraint_type, field, operator, "
+            "value_json, raw_quote, created_at FROM rejection_notes "
+            "WHERE trip_id = ? AND category IN (?, 'ALL') ORDER BY note_id ASC"
+        )
+        params: tuple[Any, ...] = (trip_id, cat)
+    else:
+        query = (
+            "SELECT note_id, trip_id, category, constraint_type, field, operator, "
+            "value_json, raw_quote, created_at FROM rejection_notes "
+            "WHERE trip_id = ? ORDER BY note_id ASC"
+        )
+        params = (trip_id,)
+
+    async with db.execute(query, params) as cur:
+        rows = await cur.fetchall()
+
+    notes: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["value"] = json.loads(item["value_json"])
+        notes.append(item)
+    return notes
+
+
+def _compute_total_price_paise(
+    item: dict[str, Any],
+    category: str,
+    nights: int,
+    travelers_count: int,
+) -> int:
+    if category == "HOTEL":
+        return int(item["price_per_night_paise"]) * max(1, nights)
+    return int(item["price_paise"]) * max(1, travelers_count)
+
+
+def _activity_window(start_iso: str, start_hour: float, duration_mins: int) -> tuple[datetime, datetime]:
+    base_dt = datetime.fromisoformat(start_iso)
+    hours = int(start_hour)
+    mins = int(round((start_hour - hours) * 60))
+    act_start = base_dt.replace(hour=hours, minute=mins, second=0, microsecond=0)
+    act_end = act_start + timedelta(minutes=duration_mins)
+    return act_start, act_end
+
+
+def _composite_score(
+    item: dict[str, Any],
+    category: str,
+    min_price: int,
+    max_price: int,
+    min_dur: int,
+    max_dur: int,
+    prefer_nonstop: bool,
+    penalty: float,
+) -> float:
+    price = item["_total_price_paise"]
+    price_norm = 1.0 - ((price - min_price) / max(1, max_price - min_price))
+
+    if category == "FLIGHT":
+        dur_norm = 1.0 - ((item["duration_mins"] - min_dur) / max(1, max_dur - min_dur))
+        nonstop_bonus = 0.30 if (item["stops"] == 0 and prefer_nonstop) else (0.18 if item["stops"] == 0 else 0.0)
+        score = 0.45 * price_norm + 0.35 * dur_norm + nonstop_bonus
+    elif category == "HOTEL":
+        rating_norm = (item["rating"] - 3.5) / 1.5
+        dist_norm = max(0.0, 1.0 - (item["distance_to_center_km"] / 5.0))
+        score = 0.40 * price_norm + 0.40 * rating_norm + 0.20 * dist_norm
+    else:
+        rating_norm = (item["rating"] - 3.5) / 1.5
+        score = 0.50 * price_norm + 0.50 * rating_norm
+
+    return score - penalty
+
+
+def _build_tradeoff(
+    opt: dict[str, Any],
+    cheapest: dict[str, Any],
+    category: str,
+) -> str:
+    if opt["option_id"] == cheapest["option_id"]:
+        return f"Cheapest option at {_format_rupees(opt['_total_price_paise'])}"
+
+    diff = opt["_total_price_paise"] - cheapest["_total_price_paise"]
+    diff_str = _format_rupees(diff)
+
+    if category == "FLIGHT":
+        saved = cheapest["duration_mins"] - opt["duration_mins"]
+        if opt["stops"] == 0 and cheapest["stops"] > 0 and saved > 0:
+            return f"Non-stop, saves {saved} mins for {diff_str} more"
+        if saved > 0:
+            return f"Saves {saved} mins for {diff_str} more"
+        if opt["cancel_fee_bps"] < cheapest["cancel_fee_bps"]:
+            return f"Lower cancel fee for {diff_str} more"
+        return f"Better schedule for {diff_str} more"
+
+    if category == "HOTEL":
+        if opt["rating"] > cheapest["rating"]:
+            return f"Rated {opt['rating']:.1f}★ vs {cheapest['rating']:.1f}★ for {diff_str} more"
+        if opt["distance_to_center_km"] < cheapest["distance_to_center_km"]:
+            return f"Closer to center ({opt['distance_to_center_km']} km) for {diff_str} more"
+        return f"Upgraded stay for {diff_str} more"
+
+    if opt["rating"] > cheapest["rating"]:
+        return f"Higher rated ({opt['rating']:.1f}★) for {diff_str} more"
+    return f"Upgraded experience for {diff_str} more"
+
+
+def _build_spoken_summary(opt: dict[str, Any], archetype: str, category: str) -> str:
+    label = archetype.replace("_", " ").title()
+    price_str = _format_rupees(opt["_total_price_paise"])
+    fee_pct = opt["cancel_fee_bps"] / 100
+    fee_text = "free cancel" if fee_pct == 0 else f"{fee_pct:g}% cancel fee"
+
+    if category == "FLIGHT":
+        stops_text = "non-stop" if opt["stops"] == 0 else f"{opt['stops']}-stop"
+        hrs, mins = divmod(opt["duration_mins"], 60)
+        summary = f"{label}: {opt['title']}, {stops_text}, {hrs}h {mins}m, {price_str}, {fee_text}."
+    elif category == "HOTEL":
+        summary = (
+            f"{label}: {opt['title']}, {opt['rating']:.1f} stars, "
+            f"{opt['distance_to_center_km']} km out, {price_str} total, {fee_text}."
+        )
+    else:
+        summary = (
+            f"{label}: {opt['title']}, {opt['rating']:.1f} stars, "
+            f"{opt['duration_mins']} mins, {price_str}, {fee_text}."
+        )
+
+    words = summary.split()
+    if len(words) >= 35:
+        summary = " ".join(words[:34])
+    return summary
+
+
+async def search_top_three_options(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    category: str,
+    destination: str,
+    start_iso: str,
+    end_iso: str,
+    origin: str | None = None,
+    nights: int = 1,
+    travelers_count: int = 1,
+    prefer_nonstop: bool = False,
+) -> RuleOfThreeResult:
+    """Filter catalog options by budget, rejection notes, and overlap, then return Rule-of-Three."""
+    cat = category.strip().upper()
+    summary = await get_ledger_summary(db, trip_id)
+    available_paise = int(summary["available_paise"])
+
+    raw_options = get_catalog_options(cat, destination, origin=origin)
+    screened_count = len(raw_options)
+    dropped_summary: list[str] = []
+
+    # Step A: Budget ceiling
+    within_budget: list[dict[str, Any]] = []
+    budget_dropped_prices: list[int] = []
+    for raw in raw_options:
+        opt = dict(raw)
+        total_price = _compute_total_price_paise(opt, cat, nights, travelers_count)
+        opt["_total_price_paise"] = total_price
+        if total_price <= available_paise:
+            within_budget.append(opt)
+        else:
+            budget_dropped_prices.append(total_price)
+
+    if budget_dropped_prices:
+        dropped_summary.append(
+            f"{len(budget_dropped_prices)} options dropped: exceeded remaining budget of {_format_rupees(available_paise)}"
+        )
+
+    # Step B: Persistent Rejection Notes
+    notes = await get_rejection_notes(db, trip_id, cat)
+    honored_notes: list[str] = []
+    survivors = list(within_budget)
+
+    for note in notes:
+        honored_notes.append(note["raw_quote"])
+        if note["constraint_type"] == "hard_filter":
+            kept: list[dict[str, Any]] = []
+            dropped_count = 0
+            for opt in survivors:
+                if _matches_constraint(opt, note["field"], note["operator"], note["value"]):
+                    kept.append(opt)
+                else:
+                    dropped_count += 1
+            survivors = kept
+            if dropped_count > 0:
+                dropped_summary.append(
+                    f"{dropped_count} options dropped: {note['raw_quote']}"
+                )
+
+    # Compute soft penalties on surviving options
+    for opt in survivors:
+        penalty = 0.0
+        for note in notes:
+            if note["constraint_type"] == "soft_penalty":
+                if not _matches_constraint(opt, note["field"], note["operator"], note["value"]):
+                    penalty += 0.35
+        opt["_soft_penalty"] = penalty
+
+    # Step C: Itinerary Overlap Guard (ACTIVITY)
+    if cat == "ACTIVITY" and survivors:
+        async with db.execute(
+            "SELECT start_iso, end_iso FROM itinerary_items "
+            "WHERE trip_id = ? AND category = 'ACTIVITY' "
+            "AND status IN ('HELD', 'CONFIRMED', 'MODIFIED')",
+            (trip_id,),
+        ) as cur:
+            booked_rows = await cur.fetchall()
+
+        booked_windows = [
+            (datetime.fromisoformat(r["start_iso"]), datetime.fromisoformat(r["end_iso"]))
+            for r in booked_rows
+        ]
+        if booked_windows:
+            non_overlapping: list[dict[str, Any]] = []
+            overlap_dropped = 0
+            for opt in survivors:
+                c_start, c_end = _activity_window(start_iso, opt["start_hour"], opt["duration_mins"])
+                overlaps = any(c_start < b_end and c_end > b_start for b_start, b_end in booked_windows)
+                if overlaps:
+                    overlap_dropped += 1
+                else:
+                    non_overlapping.append(opt)
+            survivors = non_overlapping
+            if overlap_dropped > 0:
+                dropped_summary.append(
+                    f"{overlap_dropped} activities dropped: overlapped existing itinerary"
+                )
+
+    # Step D: Rule-of-Three Archetypes
+    if not survivors:
+        shortfall: int | None = None
+        if budget_dropped_prices and not within_budget:
+            shortfall = min(budget_dropped_prices) - available_paise
+        raise NoFeasibleOptionsError(
+            f"No feasible {cat} options found for {destination}",
+            screened_count=screened_count,
+            dropped_reasons=dropped_summary,
+            shortfall_paise=shortfall,
+        )
+
+    min_price = min(o["_total_price_paise"] for o in survivors)
+    max_price = max(o["_total_price_paise"] for o in survivors)
+    min_dur = min(o.get("duration_mins", 0) for o in survivors)
+    max_dur = max(o.get("duration_mins", 0) for o in survivors)
+
+    for opt in survivors:
+        opt["_score"] = _composite_score(
+            opt,
+            cat,
+            min_price=min_price,
+            max_price=max_price,
+            min_dur=min_dur,
+            max_dur=max_dur,
+            prefer_nonstop=prefer_nonstop,
+            penalty=opt["_soft_penalty"],
+        )
+
+    picked: list[tuple[str, dict[str, Any]]] = []
+    used_ids: set[str] = set()
+
+    # 1. best_value
+    cheapest_opt = min(
+        survivors,
+        key=lambda o: (o["_total_price_paise"], -o.get("rating", 0.0), o.get("duration_mins", 0), o["option_id"]),
+    )
+    picked.append(("best_value", cheapest_opt))
+    used_ids.add(cheapest_opt["option_id"])
+
+    # 2. balanced
+    remaining = [o for o in survivors if o["option_id"] not in used_ids]
+    if remaining:
+        balanced_opt = max(remaining, key=lambda o: (o["_score"], -o["_total_price_paise"], o["option_id"]))
+        picked.append(("balanced", balanced_opt))
+        used_ids.add(balanced_opt["option_id"])
+
+    # 3. convenience
+    remaining = [o for o in survivors if o["option_id"] not in used_ids]
+    if remaining:
+        if cat == "FLIGHT":
+            conv_opt = min(remaining, key=lambda o: (o["stops"], o["duration_mins"], o["_total_price_paise"], o["option_id"]))
+        elif cat == "HOTEL":
+            conv_opt = min(remaining, key=lambda o: (-o["rating"], o["distance_to_center_km"], o["_total_price_paise"], o["option_id"]))
+        else:
+            conv_opt = min(remaining, key=lambda o: (-o["rating"], o["duration_mins"], o["_total_price_paise"], o["option_id"]))
+        picked.append(("convenience", conv_opt))
+        used_ids.add(conv_opt["option_id"])
+
+    ranked_options = [
+        RankedOption(
+            archetype=arch,  # type: ignore[arg-type]
+            option_id=opt["option_id"],
+            title=opt["title"],
+            total_price_paise=opt["_total_price_paise"],
+            cancel_fee_bps=opt["cancel_fee_bps"],
+            tradeoff_vs_cheapest=_build_tradeoff(opt, cheapest_opt, cat),
+            spoken_summary=_build_spoken_summary(opt, arch, cat),
+        )
+        for arch, opt in picked
+    ]
+
+    return RuleOfThreeResult(
+        options=ranked_options,
+        screened_count=screened_count,
+        dropped_summary=dropped_summary,
+        honored_rejection_notes=honored_notes,
+    )
