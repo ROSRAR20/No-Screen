@@ -234,3 +234,57 @@ async def test_activity_time_overlap_filter(db):
     # None of the overlapping morning activities (08:00-11:00, 09:00-11:00, 10:00-13:30, 11:30-14:00) should be returned
     returned_ids = {o.option_id for o in res.options}
     assert returned_ids.isdisjoint({"ACT-COK-01", "ACT-COK-02", "ACT-COK-03", "ACT-COK-06"})
+
+
+@pytest.mark.asyncio
+async def test_route_alias_and_category_normalization_and_fallback(db):
+    """Mixed-case city/category aliases and unseeded routes both return 3 feasible options."""
+    await create_trip(db, "trip-alias", "Goa", 10_000_000, "init-alias")
+
+    res_full = await search_top_three_options(
+        db,
+        trip_id="trip-alias",
+        category="flight",
+        destination="Goa",
+        origin="Bengaluru",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+        travelers_count=2,
+    )
+    res_codes = await search_top_three_options(
+        db,
+        trip_id="trip-alias",
+        category="FLIGHTS",
+        destination="GOA",
+        origin="BLR",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+        travelers_count=2,
+    )
+    res_paren = await search_top_three_options(
+        db,
+        trip_id="trip-alias",
+        category="FLIGHT",
+        destination="Goa",
+        origin="Bengaluru (BLR)",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+        travelers_count=2,
+    )
+
+    assert len(res_full.options) == 3
+    assert [o.option_id for o in res_full.options] == [o.option_id for o in res_codes.options]
+    assert [o.option_id for o in res_full.options] == [o.option_id for o in res_paren.options]
+
+    # Deterministic fallback for unseeded Indian city pair
+    res_fallback = await search_top_three_options(
+        db,
+        trip_id="trip-alias",
+        category="flights",
+        destination="Udaipur",
+        origin="Bombay",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+    )
+    assert res_fallback.screened_count == 10
+    assert len(res_fallback.options) == 3

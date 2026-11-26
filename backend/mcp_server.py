@@ -362,7 +362,11 @@ async def get_itinerary_and_ledger(
 
 
 if __name__ == "__main__":
+    import logging
+    import os
     import uvicorn
 
+    logging.basicConfig(level=logging.INFO)
+    port = int(os.getenv("MCP_PORT", "8765"))
     app = mcp.streamable_http_app(streamable_http_path="/mcp")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=port)

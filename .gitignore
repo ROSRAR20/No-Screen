@@ -1,0 +1,13 @@
+# Environment & secrets
+.env
+
+# SQLite databases & WAL sidecars
+*.db
+*.db-wal
+*.db-shm
+
+# Python / pytest
+__pycache__/
+.pytest_cache/
+.venv/
+venv/

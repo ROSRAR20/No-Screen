@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import aiosqlite
 from pydantic import BaseModel, Field
 
-from backend.catalog import get_catalog_options
+from backend.catalog import get_catalog_options, normalize_category
 from backend.db import begin_immediate
 from backend.ledger import get_ledger_summary
+
+logger = logging.getLogger("hipb.decision")
 
 SUPPORTED_OPERATORS = ("gt", "gte", "lt", "lte", "eq", "neq", "not_in", "contains")
 SUPPORTED_CONSTRAINT_TYPES = ("hard_filter", "soft_penalty")
@@ -98,7 +101,7 @@ async def record_rejection_note(
     if operator not in SUPPORTED_OPERATORS:
         raise ValueError(f"Invalid operator: {operator}")
 
-    cat = category.strip().upper()
+    cat = normalize_category(category)
     value_json = json.dumps(value)
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -129,7 +132,7 @@ async def get_rejection_notes(
 ) -> list[dict[str, Any]]:
     """Fetch active rejection notes for a trip (optionally filtered by category or ALL)."""
     if category is not None:
-        cat = category.strip().upper()
+        cat = normalize_category(category)
         query = (
             "SELECT note_id, trip_id, category, constraint_type, field, operator, "
             "value_json, raw_quote, created_at FROM rejection_notes "
@@ -276,7 +279,15 @@ async def search_top_three_options(
     prefer_nonstop: bool = False,
 ) -> RuleOfThreeResult:
     """Filter catalog options by budget, rejection notes, and overlap, then return Rule-of-Three."""
-    cat = category.strip().upper()
+    cat = normalize_category(category)
+    logger.info(
+        "search_top_three_options trip_id=%s category=%r->%s origin=%r destination=%r",
+        trip_id,
+        category,
+        cat,
+        origin,
+        destination,
+    )
     summary = await get_ledger_summary(db, trip_id)
     available_paise = int(summary["available_paise"])
 
