@@ -18,6 +18,10 @@ class LedgerError(Exception):
 class BudgetExceededError(LedgerError):
     """Raised when an operation would exceed available trip budget."""
 
+    def __init__(self, message: str, shortfall_paise: int | None = None) -> None:
+        super().__init__(message)
+        self.shortfall_paise = shortfall_paise
+
 
 class StaleVersionError(LedgerError):
     """Raised when expected_version does not match trips.itinerary_version."""
