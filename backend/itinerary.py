@@ -72,12 +72,14 @@ async def _fetch_active_other_items(
 
 
 def _detect_flight_shift_impacts(
+    old_start: datetime,
+    old_end: datetime,
     new_start: datetime,
     new_end: datetime,
     other_items: list[dict[str, Any]],
 ) -> list[str]:
     warnings: list[str] = []
-    other_flights = [o for o in other_items if o["category"] == "FLIGHT"]
+    other_flights = [o for o in other_items if o["category"] in ("FLIGHT", "TRAIN", "BUS")]
 
     # Determine outbound arrival and return departure bounds
     if other_flights:
@@ -91,13 +93,13 @@ def _detect_flight_shift_impacts(
         window_start = all_flight_windows[0][0]
         window_end = all_flight_windows[-1][1]
     elif (new_end - new_start) > timedelta(hours=12):
-        # Single flight item representing the full trip flight window
+        # Single transit item representing the full trip window
         window_start = new_start
         window_end = new_end
         outbound_arrival = new_start
         return_departure = new_end
     else:
-        # Single flight leg (assumed outbound)
+        # Single transit leg (assumed outbound)
         window_start = new_start
         window_end = None
         outbound_arrival = new_end
@@ -118,6 +120,10 @@ def _detect_flight_shift_impacts(
                 warnings.append(
                     f"activity_buffer_violation: {other['item_id']} ({other['title']}) falls outside safe flight buffer"
                 )
+        elif other["category"] == "TRANSFER" and new_end != old_end:
+            warnings.append(
+                f"transfer_pickup_adjustment: {other['item_id']} ({other['title']}) needs a pickup time adjustment"
+            )
 
     # Check activity-vs-activity overlaps
     activities = [o for o in other_items if o["category"] == "ACTIVITY"]
@@ -197,11 +203,13 @@ async def preview_itinerary_change(
     new_end_dt = datetime.fromisoformat(eff_end_iso)
 
     affected_items: list[str] = []
-    if item["category"] == "FLIGHT":
-        affected_items.extend(_detect_flight_shift_impacts(new_start_dt, new_end_dt, other_items))
+    old_start_dt = datetime.fromisoformat(item["start_iso"])
+    old_end_dt = datetime.fromisoformat(item["end_iso"])
+    if item["category"] in ("FLIGHT", "TRAIN", "BUS"):
+        affected_items.extend(
+            _detect_flight_shift_impacts(old_start_dt, old_end_dt, new_start_dt, new_end_dt, other_items)
+        )
     elif item["category"] == "HOTEL":
-        old_start_dt = datetime.fromisoformat(item["start_iso"])
-        old_end_dt = datetime.fromisoformat(item["end_iso"])
         affected_items.extend(
             _detect_hotel_shorten_impacts(old_start_dt, old_end_dt, new_start_dt, new_end_dt, other_items)
         )

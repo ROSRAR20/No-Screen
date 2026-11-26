@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-from backend.catalog import get_flights, get_hotels
+from backend.catalog import get_activities, get_flights, get_hotels
 from backend.db import init_db
 from backend.decision import (
     NoFeasibleOptionsError,
@@ -289,3 +289,101 @@ async def test_route_alias_and_category_normalization_and_fallback(db):
     )
     assert res_fallback.screened_count == 10
     assert len(res_fallback.options) == 3
+
+
+@pytest.mark.asyncio
+async def test_multimodal_train_bus_transfer_and_locality_filtering(db):
+    """Verify TRAIN, BUS, TRANSFER, locality filtering, and <12 word spoken summaries."""
+    await create_trip(db, "trip-multi", "Goa", 10_000_000, "init-multi")
+
+    # 1. TRAIN & BUS on seeded route + unseeded fallback
+    for cat in ("train", "bus"):
+        res = await search_top_three_options(
+            db,
+            trip_id="trip-multi",
+            category=cat,
+            destination="Goa",
+            origin="Bengaluru",
+            start_iso="2026-12-10T00:00:00+05:30",
+            end_iso="2026-12-10T23:59:00+05:30",
+        )
+        assert res.screened_count >= 4
+        assert len(res.options) == 3
+        for opt in res.options:
+            assert len(opt.spoken_summary.split()) < 12
+            assert (" AM" in opt.spoken_summary) or (" PM" in opt.spoken_summary)
+
+        fb = await search_top_three_options(
+            db,
+            trip_id="trip-multi",
+            category=cat,
+            destination="Udaipur",
+            origin="Mumbai",
+            start_iso="2026-12-10T00:00:00+05:30",
+            end_iso="2026-12-10T23:59:00+05:30",
+        )
+        assert fb.screened_count >= 4
+        assert len(fb.options) == 3
+
+    # 2. TRANSFER options + persistence in itinerary_items (expanded CHECK constraint)
+    trf_res = await search_top_three_options(
+        db,
+        trip_id="trip-multi",
+        category="transfer",
+        destination="Goa",
+        start_iso="2026-12-10T10:00:00+05:30",
+        end_iso="2026-12-10T11:00:00+05:30",
+    )
+    assert trf_res.screened_count >= 3
+    assert len(trf_res.options) == 3
+    for opt in trf_res.options:
+        assert len(opt.spoken_summary.split()) < 12
+
+    picked_trf = trf_res.options[0]
+    await hold_item(
+        db,
+        trip_id="trip-multi",
+        item_id="trf-item-1",
+        category="TRANSFER",
+        title=picked_trf.title,
+        price_paise=picked_trf.total_price_paise,
+        cancel_fee_bps=picked_trf.cancel_fee_bps,
+        start_iso="2026-12-10T10:00:00+05:30",
+        end_iso="2026-12-10T10:45:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-trf-1",
+        expected_version=1,
+    )
+    committed_trf = await commit_hold(db, "trip-multi", "trf-item-1", "commit-trf-1", expected_version=2)
+    assert committed_trf["item"]["category"] == "TRANSFER"
+
+    # 3. Locality field on every hotel and activity + locality hard_filter
+    hotels_by_id = {h["option_id"]: h for h in get_hotels("Goa")}
+    assert all("locality" in h and h["locality"] for h in hotels_by_id.values())
+    acts_by_id = {a["option_id"]: a for a in get_activities("Goa")}
+    assert all("locality" in a and a["locality"] for a in acts_by_id.values())
+
+    await record_rejection_note(
+        db,
+        trip_id="trip-multi",
+        category="HOTEL",
+        constraint_type="hard_filter",
+        field="locality",
+        operator="eq",
+        value="North Goa",
+        raw_quote="North Goa only",
+    )
+    hotel_loc_res = await search_top_three_options(
+        db,
+        trip_id="trip-multi",
+        category="HOTEL",
+        destination="Goa",
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        nights=2,
+    )
+    assert len(hotel_loc_res.options) >= 1
+    for opt in hotel_loc_res.options:
+        assert hotels_by_id[opt.option_id]["locality"] == "North Goa"
+        assert "North Goa" in opt.spoken_summary
+        assert len(opt.spoken_summary.split()) < 12

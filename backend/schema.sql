@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS trips (
 CREATE TABLE IF NOT EXISTS itinerary_items (
     item_id TEXT PRIMARY KEY,
     trip_id TEXT NOT NULL REFERENCES trips(trip_id),
-    category TEXT NOT NULL CHECK (category IN ('FLIGHT', 'HOTEL', 'ACTIVITY')),
+    category TEXT NOT NULL CHECK (category IN ('FLIGHT', 'TRAIN', 'BUS', 'HOTEL', 'ACTIVITY', 'TRANSFER')),
     title TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('PROPOSED', 'HELD', 'CONFIRMED', 'MODIFIED', 'CANCELLED', 'EXPIRED')),
     price_paise INTEGER NOT NULL CHECK (price_paise >= 0),

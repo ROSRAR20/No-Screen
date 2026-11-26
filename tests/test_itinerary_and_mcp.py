@@ -328,3 +328,49 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
             idempotency_key="mcp-hold-2",
             expected_version=1,
         )
+
+
+@pytest.mark.asyncio
+async def test_transit_arrival_shift_flags_transfer_pickup_adjustment(db):
+    """Shifting a TRAIN arrival time flags an active TRANSFER item for pickup adjustment."""
+    await create_trip(db, "trip-trf", "Goa", 3_000_000, "init-trf")
+    await hold_item(
+        db,
+        trip_id="trip-trf",
+        item_id="trn-1",
+        category="TRAIN",
+        title="Vande Bharat Express",
+        price_paise=180_000,
+        cancel_fee_bps=1000,
+        start_iso="2026-12-10T06:00:00+05:30",
+        end_iso="2026-12-10T14:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-trn-1",
+        expected_version=1,
+    )
+    await commit_hold(db, "trip-trf", "trn-1", "commit-trn-1", expected_version=2)
+
+    await hold_item(
+        db,
+        trip_id="trip-trf",
+        item_id="trf-1",
+        category="TRANSFER",
+        title="Goa AC Sedan Cab",
+        price_paise=95_000,
+        cancel_fee_bps=500,
+        start_iso="2026-12-10T14:15:00+05:30",
+        end_iso="2026-12-10T15:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-trf-shift",
+        expected_version=3,
+    )
+    await commit_hold(db, "trip-trf", "trf-1", "commit-trf-shift", expected_version=4)
+
+    preview = await preview_itinerary_change(
+        db,
+        trip_id="trip-trf",
+        item_id="trn-1",
+        new_start_iso="2026-12-10T07:30:00+05:30",
+        new_end_iso="2026-12-10T16:00:00+05:30",
+    )
+    assert any("transfer_pickup_adjustment" in w and "trf-1" in w for w in preview.affected_items)

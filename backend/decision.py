@@ -166,6 +166,8 @@ def _compute_total_price_paise(
 ) -> int:
     if category == "HOTEL":
         return int(item["price_per_night_paise"]) * max(1, nights)
+    if category == "TRANSFER":
+        return int(item["price_paise"])
     return int(item["price_paise"]) * max(1, travelers_count)
 
 
@@ -191,7 +193,7 @@ def _composite_score(
     price = item["_total_price_paise"]
     price_norm = 1.0 - ((price - min_price) / max(1, max_price - min_price))
 
-    if category == "FLIGHT":
+    if category in ("FLIGHT", "TRAIN", "BUS"):
         dur_norm = 1.0 - ((item["duration_mins"] - min_dur) / max(1, max_dur - min_dur))
         nonstop_bonus = 0.30 if (item["stops"] == 0 and prefer_nonstop) else (0.18 if item["stops"] == 0 else 0.0)
         score = 0.45 * price_norm + 0.35 * dur_norm + nonstop_bonus
@@ -217,9 +219,9 @@ def _build_tradeoff(
     diff = opt["_total_price_paise"] - cheapest["_total_price_paise"]
     diff_str = _format_rupees(diff)
 
-    if category == "FLIGHT":
+    if category in ("FLIGHT", "TRAIN", "BUS"):
         saved = cheapest["duration_mins"] - opt["duration_mins"]
-        if opt["stops"] == 0 and cheapest["stops"] > 0 and saved > 0:
+        if category == "FLIGHT" and opt["stops"] == 0 and cheapest["stops"] > 0 and saved > 0:
             return f"Non-stop, saves {saved} mins for {diff_str} more"
         if saved > 0:
             return f"Saves {saved} mins for {diff_str} more"
@@ -234,9 +236,9 @@ def _build_tradeoff(
             return f"Closer to center ({opt['distance_to_center_km']} km) for {diff_str} more"
         return f"Upgraded stay for {diff_str} more"
 
-    if opt["rating"] > cheapest["rating"]:
+    if opt.get("rating", 0.0) > cheapest.get("rating", 0.0):
         return f"Higher rated ({opt['rating']:.1f}★) for {diff_str} more"
-    return f"Upgraded experience for {diff_str} more"
+    return f"Upgraded option for {diff_str} more"
 
 
 def _format_hour_ampm(hour_float: float) -> str:
@@ -247,37 +249,47 @@ def _format_hour_ampm(hour_float: float) -> str:
     return f"{hh12}:{mm:02d} {period}"
 
 
-def _build_spoken_summary(opt: dict[str, Any], archetype: str, category: str) -> str:
+def _build_spoken_summary(
+    opt: dict[str, Any],
+    archetype: str,
+    category: str,
+    option_num: int = 1,
+) -> str:
     label = archetype.replace("_", " ").title()
     price_str = _format_rupees(opt["_total_price_paise"])
-    fee_pct = opt["cancel_fee_bps"] / 100
-    fee_text = "free cancel" if fee_pct == 0 else f"{fee_pct:g}% cancel fee"
 
-    if category == "FLIGHT":
-        stops_text = "non-stop" if opt["stops"] == 0 else f"{opt['stops']}-stop"
-        hrs, mins = divmod(opt["duration_mins"], 60)
+    if category in ("FLIGHT", "TRAIN", "BUS"):
         dep_time = _format_hour_ampm(float(opt["departure_hour"]))
-        flight_name = (
+        short_name = (
             f"{opt['airline']} {opt['flight_number']}"
-            if "airline" in opt and "flight_number" in opt
-            else opt["title"]
+            if category == "FLIGHT" and "airline" in opt and "flight_number" in opt
+            else opt["title"].split(" (")[0]
         )
-        summary = f"{label}: {flight_name} at {dep_time}, {stops_text}, {hrs}h {mins}m, {price_str}, {fee_text}."
-    elif category == "HOTEL":
-        summary = (
-            f"{label}: {opt['title']}, {opt['rating']:.1f} stars, "
-            f"{opt['distance_to_center_km']} km out, {price_str} total, {fee_text}."
-        )
-    else:
-        summary = (
-            f"{label}: {opt['title']}, {opt['rating']:.1f} stars, "
-            f"{opt['duration_mins']} mins, {price_str}, {fee_text}."
-        )
+        candidate = f"Option {option_num}, {label}: {short_name}, {dep_time}, {price_str}."
+        if len(candidate.split()) >= 12:
+            candidate = f"Option {option_num}, {label}: {dep_time}, {price_str}."
+        return candidate
 
-    words = summary.split()
-    if len(words) >= 35:
-        summary = " ".join(words[:34])
-    return summary
+    if category == "HOTEL":
+        locality = opt.get("locality", "Central")
+        candidate = f"Option {option_num}, {label}: {opt['title']}, {locality}, {price_str}."
+        if len(candidate.split()) >= 12:
+            candidate = f"Option {option_num}, {label}: {locality}, {price_str}."
+        return candidate
+
+    if category == "ACTIVITY":
+        dep_time = _format_hour_ampm(float(opt["start_hour"]))
+        locality = opt.get("locality", "Central")
+        candidate = f"Option {option_num}, {label}: {locality}, {dep_time}, {price_str}."
+        if len(candidate.split()) >= 12:
+            candidate = f"Option {option_num}, {label}: {dep_time}, {price_str}."
+        return candidate
+
+    # TRANSFER
+    candidate = f"Option {option_num}, {label}: {opt['title']}, {price_str}."
+    if len(candidate.split()) >= 12:
+        candidate = f"Option {option_num}, {label}: {price_str}."
+    return candidate
 
 
 async def search_top_three_options(
@@ -436,7 +448,7 @@ async def search_top_three_options(
     # 3. convenience
     remaining = [o for o in survivors if o["option_id"] not in used_ids]
     if remaining:
-        if cat == "FLIGHT":
+        if cat in ("FLIGHT", "TRAIN", "BUS"):
             conv_opt = min(remaining, key=lambda o: (o["stops"], o["duration_mins"], o["_total_price_paise"], o["option_id"]))
         elif cat == "HOTEL":
             conv_opt = min(remaining, key=lambda o: (-o["rating"], o["distance_to_center_km"], o["_total_price_paise"], o["option_id"]))
@@ -453,9 +465,9 @@ async def search_top_three_options(
             total_price_paise=opt["_total_price_paise"],
             cancel_fee_bps=opt["cancel_fee_bps"],
             tradeoff_vs_cheapest=_build_tradeoff(opt, cheapest_opt, cat),
-            spoken_summary=_build_spoken_summary(opt, arch, cat),
+            spoken_summary=_build_spoken_summary(opt, arch, cat, option_num=idx),
         )
-        for arch, opt in picked
+        for idx, (arch, opt) in enumerate(picked, start=1)
     ]
 
     return RuleOfThreeResult(

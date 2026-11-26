@@ -35,10 +35,21 @@ _ROUTE_ALIASES: dict[str, str] = {
 _CATEGORY_ALIASES: dict[str, str] = {
     "flight": "FLIGHT",
     "flights": "FLIGHT",
+    "train": "TRAIN",
+    "trains": "TRAIN",
+    "rail": "TRAIN",
+    "bus": "BUS",
+    "buses": "BUS",
     "hotel": "HOTEL",
     "hotels": "HOTEL",
+    "stay": "HOTEL",
     "activity": "ACTIVITY",
     "activities": "ACTIVITY",
+    "transfer": "TRANSFER",
+    "transfers": "TRANSFER",
+    "cab": "TRANSFER",
+    "cabs": "TRANSFER",
+    "shuttle": "TRANSFER",
     "all": "ALL",
 }
 
@@ -133,6 +144,157 @@ def _build_flights() -> list[dict[str, Any]]:
     return flights
 
 
+_DEST_LOCALITIES: dict[str, list[str]] = {
+    "GOA": ["North Goa", "South Goa", "Central"],
+    "JAI": ["Pink City", "Amer Road", "Central"],
+    "COK": ["Fort Kochi", "Marine Drive", "Central"],
+    "COORG": ["Madikeri", "Kushalnagar", "Central"],
+}
+
+
+def _locality_for(code: str, label: str, idx: int) -> str:
+    locs = _DEST_LOCALITIES.get(code)
+    if locs:
+        return locs[idx % len(locs)]
+    fallback = [f"North {label}", f"South {label}", "Central"]
+    return fallback[idx % len(fallback)]
+
+
+def _build_trains_for_route(
+    origin: str, dest: str, base_paise: int, base_mins: int
+) -> list[dict[str, Any]]:
+    prefix = f"{origin}-{dest}"
+    specs = [
+        ("Vande Bharat Express", "20601", 6.0, base_mins, 1, int(base_paise * 1.30), 1000, True, ["AC Chair Car", "Fastest rail"]),
+        ("Shatabdi Express", "12007", 7.5, base_mins + 35, 2, int(base_paise * 1.10), 1000, True, ["Breakfast included", "Day train"]),
+        ("Superfast AC 3-Tier", "12779", 14.5, base_mins + 140, 4, int(base_paise * 0.70), 500, True, ["3AC sleeper", "Value rail"]),
+        ("Overnight AC 2-Tier", "16595", 21.0, base_mins + 180, 5, int(base_paise * 0.95), 500, True, ["2AC berth", "Overnight"]),
+    ]
+    trains: list[dict[str, Any]] = []
+    for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
+        hh = int(dep_hr)
+        mm = int(round((dep_hr - hh) * 60))
+        trains.append(
+            {
+                "option_id": f"TRN-{prefix}-{idx:02d}",
+                "category": "TRAIN",
+                "origin": origin,
+                "destination": dest,
+                "operator": "Indian Railways",
+                "train_number": num,
+                "departure_hour": dep_hr,
+                "duration_mins": dur,
+                "stops": stops,
+                "price_paise": price,
+                "cancel_fee_bps": fee_bps,
+                "refundable": refl,
+                "title": f"{name} {num} ({hh:02d}:{mm:02d})",
+                "highlights": hl,
+            }
+        )
+    return trains
+
+
+def _build_trains() -> list[dict[str, Any]]:
+    routes = [
+        ("BLR", "GOA", 140_000, 480),
+        ("DEL", "JAI", 110_000, 260),
+        ("BOM", "COK", 180_000, 720),
+        ("HYD", "COORG", 130_000, 540),
+    ]
+    trains: list[dict[str, Any]] = []
+    for origin, dest, base_paise, base_mins in routes:
+        trains.extend(_build_trains_for_route(origin, dest, base_paise, base_mins))
+    return trains
+
+
+def _build_buses_for_route(
+    origin: str, dest: str, base_paise: int, base_mins: int
+) -> list[dict[str, Any]]:
+    prefix = f"{origin}-{dest}"
+    specs = [
+        ("IntrCity SmartBus AC Seater", "IC-104", 7.0, base_mins, 1, int(base_paise * 0.75), 1500, False, ["AC Seater", "On-time"]),
+        ("VRL Volvo AC Sleeper", "VRL-210", 21.5, base_mins + 45, 2, int(base_paise * 1.00), 1000, True, ["Volvo 9600", "Lower berth"]),
+        ("SRS Multi-Axle AC Sleeper", "SRS-318", 22.25, base_mins + 30, 1, int(base_paise * 1.10), 1000, True, ["Multi-axle", "Charging port"]),
+        ("Orange Tours Volvo B11R", "ORG-422", 20.0, base_mins + 60, 2, int(base_paise * 1.25), 500, True, ["Single sleeper", "Blanket & water"]),
+    ]
+    buses: list[dict[str, Any]] = []
+    for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
+        hh = int(dep_hr)
+        mm = int(round((dep_hr - hh) * 60))
+        buses.append(
+            {
+                "option_id": f"BUS-{prefix}-{idx:02d}",
+                "category": "BUS",
+                "origin": origin,
+                "destination": dest,
+                "operator": name,
+                "bus_number": num,
+                "departure_hour": dep_hr,
+                "duration_mins": dur,
+                "stops": stops,
+                "price_paise": price,
+                "cancel_fee_bps": fee_bps,
+                "refundable": refl,
+                "title": f"{name} ({hh:02d}:{mm:02d})",
+                "highlights": hl,
+            }
+        )
+    return buses
+
+
+def _build_buses() -> list[dict[str, Any]]:
+    routes = [
+        ("BLR", "GOA", 110_000, 660),
+        ("DEL", "JAI", 80_000, 330),
+        ("BOM", "COK", 160_000, 960),
+        ("HYD", "COORG", 120_000, 690),
+    ]
+    buses: list[dict[str, Any]] = []
+    for origin, dest, base_paise, base_mins in routes:
+        buses.extend(_build_buses_for_route(origin, dest, base_paise, base_mins))
+    return buses
+
+
+def _build_transfers_for_dest(code: str, label: str, base_paise: int) -> list[dict[str, Any]]:
+    specs = [
+        ("shared_shuttle", 45, int(base_paise * 0.45), 0, 4.2, f"{label} Shared Airport Shuttle", ["Fixed schedule", "Free cancel"]),
+        ("sedan", 35, base_paise, 500, 4.6, f"{label} AC Sedan Cab", ["Door-to-door", "4 seats"]),
+        ("suv", 35, int(base_paise * 1.55), 500, 4.8, f"{label} Private SUV Transfer", ["6 seats + luggage", "Meet & greet"]),
+    ]
+    transfers: list[dict[str, Any]] = []
+    for idx, (ttype, dur, price, fee_bps, rating, title, hl) in enumerate(specs, start=1):
+        transfers.append(
+            {
+                "option_id": f"TRF-{code}-{idx:02d}",
+                "category": "TRANSFER",
+                "destination": code,
+                "transfer_type": ttype,
+                "duration_mins": dur,
+                "price_paise": price,
+                "cancel_fee_bps": fee_bps,
+                "rating": rating,
+                "locality": "Central",
+                "title": title,
+                "highlights": hl,
+            }
+        )
+    return transfers
+
+
+def _build_transfers() -> list[dict[str, Any]]:
+    dests = [
+        ("GOA", "Goa", 95_000),
+        ("JAI", "Jaipur", 70_000),
+        ("COK", "Kochi", 85_000),
+        ("COORG", "Coorg", 110_000),
+    ]
+    transfers: list[dict[str, Any]] = []
+    for code, label, base_paise in dests:
+        transfers.extend(_build_transfers_for_dest(code, label, base_paise))
+    return transfers
+
+
 def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[str, Any]]:
     specs = [
         ("hostel", f"Zostel {label} Hub", 4.1, 1.2, int(base_night * 0.35), 1000, ["wifi", "veg_breakfast"], ["Social dorms", "Central"]),
@@ -152,6 +314,7 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
                 "category": "HOTEL",
                 "destination": code,
                 "property_type": ptype,
+                "locality": _locality_for(code, label, idx - 1),
                 "rating": rating,
                 "distance_to_center_km": dist,
                 "price_per_night_paise": price,
@@ -197,6 +360,7 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
                 "category": "ACTIVITY",
                 "destination": code,
                 "activity_type": atype,
+                "locality": _locality_for(code, label, idx - 1),
                 "start_hour": start_hr,
                 "duration_mins": dur,
                 "price_paise": price,
@@ -225,8 +389,11 @@ def _build_activities() -> list[dict[str, Any]]:
 
 CATALOG: dict[str, list[dict[str, Any]]] = {
     "FLIGHT": _build_flights(),
+    "TRAIN": _build_trains(),
+    "BUS": _build_buses(),
     "HOTEL": _build_hotels(),
     "ACTIVITY": _build_activities(),
+    "TRANSFER": _build_transfers(),
 }
 
 
@@ -289,6 +456,57 @@ def get_activities(destination: str) -> list[dict[str, Any]]:
     return _build_activities_for_dest(dest_norm, _display_label(destination, dest_norm), base_paise)
 
 
+def get_trains(destination: str, origin: str | None = None) -> list[dict[str, Any]]:
+    """Return raw train options for a destination and optional origin (with deterministic fallback)."""
+    dest_norm = _normalize_place(destination)
+    orig_norm = _normalize_place(origin) if origin else None
+    matches = [
+        dict(item)
+        for item in CATALOG["TRAIN"]
+        if item["destination"] == dest_norm and (orig_norm is None or item["origin"] == orig_norm)
+    ]
+    if matches:
+        return matches
+
+    eff_orig = orig_norm or "DEL"
+    if eff_orig == dest_norm:
+        eff_orig = "BLR" if dest_norm != "BLR" else "DEL"
+    base_paise = _seed_int(f"train:{eff_orig}-{dest_norm}", 100_000, 190_000)
+    base_mins = _seed_int(f"train_dur:{eff_orig}-{dest_norm}", 240, 720)
+    return _build_trains_for_route(eff_orig, dest_norm, base_paise, base_mins)
+
+
+def get_buses(destination: str, origin: str | None = None) -> list[dict[str, Any]]:
+    """Return raw bus options for a destination and optional origin (with deterministic fallback)."""
+    dest_norm = _normalize_place(destination)
+    orig_norm = _normalize_place(origin) if origin else None
+    matches = [
+        dict(item)
+        for item in CATALOG["BUS"]
+        if item["destination"] == dest_norm and (orig_norm is None or item["origin"] == orig_norm)
+    ]
+    if matches:
+        return matches
+
+    eff_orig = orig_norm or "DEL"
+    if eff_orig == dest_norm:
+        eff_orig = "BLR" if dest_norm != "BLR" else "DEL"
+    base_paise = _seed_int(f"bus:{eff_orig}-{dest_norm}", 80_000, 160_000)
+    base_mins = _seed_int(f"bus_dur:{eff_orig}-{dest_norm}", 300, 840)
+    return _build_buses_for_route(eff_orig, dest_norm, base_paise, base_mins)
+
+
+def get_transfers(destination: str) -> list[dict[str, Any]]:
+    """Return raw last-mile transfer options for a destination (with deterministic fallback)."""
+    dest_norm = _normalize_place(destination)
+    matches = [dict(item) for item in CATALOG["TRANSFER"] if item["destination"] == dest_norm]
+    if matches:
+        return matches
+
+    base_paise = _seed_int(f"transfer:{dest_norm}", 65_000, 115_000)
+    return _build_transfers_for_dest(dest_norm, _display_label(destination, dest_norm), base_paise)
+
+
 def get_catalog_options(
     category: str,
     destination: str,
@@ -298,8 +516,14 @@ def get_catalog_options(
     cat = normalize_category(category)
     if cat == "FLIGHT":
         return get_flights(destination, origin=origin)
+    if cat == "TRAIN":
+        return get_trains(destination, origin=origin)
+    if cat == "BUS":
+        return get_buses(destination, origin=origin)
     if cat == "HOTEL":
         return get_hotels(destination)
     if cat == "ACTIVITY":
         return get_activities(destination)
+    if cat == "TRANSFER":
+        return get_transfers(destination)
     raise ValueError(f"Unsupported category: {category}")
