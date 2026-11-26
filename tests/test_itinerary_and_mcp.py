@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from backend.db import init_db
 from backend.itinerary import (
@@ -269,9 +269,9 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
     for ro_name in ("search_top_three_options", "preview_itinerary_change", "get_itinerary_and_ledger"):
         ann = by_name[ro_name].annotations
         assert ann is not None
-        assert ann.readOnlyHint is True
-        assert ann.destructiveHint is None
-        assert ann.idempotentHint is None
+        assert ann.read_only_hint is True
+        assert ann.destructive_hint is None
+        assert ann.idempotent_hint is None
 
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
 

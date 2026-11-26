@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
 import aiosqlite
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from backend.db import init_db
@@ -42,7 +42,7 @@ class AppContext:
 
 
 @asynccontextmanager
-async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
+async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     db_path = os.getenv("HIPB_DB_PATH", "hipb.db")
     db = await init_db(db_path)
     try:
@@ -51,11 +51,8 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         await db.close()
 
 
-mcp = FastMCP(
+mcp = MCPServer(
     name="hear-it-pick-it-book-it",
-    host="0.0.0.0",
-    port=8000,
-    streamable_http_path="/mcp",
     lifespan=app_lifespan,
 )
 
@@ -365,4 +362,7 @@ async def get_itinerary_and_ledger(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    import uvicorn
+
+    app = mcp.streamable_http_app(streamable_http_path="/mcp")
+    uvicorn.run(app, host="0.0.0.0", port=8000)
