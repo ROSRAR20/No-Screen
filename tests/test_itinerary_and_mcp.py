@@ -264,6 +264,7 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         "cancel_itinerary_item",
         "get_itinerary_and_ledger",
         "add_travelers",
+        "set_item_participants",
         "compute_group_split",
         "send_confirmation_email",
     }

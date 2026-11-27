@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import json
 from typing import Any
 
@@ -97,12 +98,46 @@ async def add_travelers(
     return await _fetch_travelers(db, trip_id)
 
 
+def _match_traveler_by_name(query: str, travelers: list[dict[str, Any]]) -> str | None:
+    q = query.strip().lower()
+    if not q:
+        return None
+
+    # 1. Exact match on name or traveler_id
+    for t in travelers:
+        if t["name"].strip().lower() == q or t["traveler_id"].strip().lower() == q:
+            return t["traveler_id"]
+
+    # 2. Word / substring match (e.g. "alden" matches "Alden Ross")
+    for t in travelers:
+        name_l = t["name"].strip().lower()
+        if q in name_l.split() or q in name_l:
+            return t["traveler_id"]
+
+    # 3. Fuzzy match via SequenceMatcher
+    best_id: str | None = None
+    best_ratio = 0.0
+    for t in travelers:
+        name_l = t["name"].strip().lower()
+        ratio = max(
+            SequenceMatcher(None, q, name_l).ratio(),
+            *(SequenceMatcher(None, q, part).ratio() for part in name_l.split()),
+        )
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_id = t["traveler_id"]
+    if best_ratio >= 0.75:
+        return best_id
+    return None
+
+
 async def set_item_participants(
     db: aiosqlite.Connection,
     item_id: str,
-    traveler_ids: list[str],
+    traveler_ids: list[str] | None = None,
+    exclude_traveler_names: list[str] | None = None,
 ) -> list[str]:
-    """Replace item_participants for an item so travelers can opt out of activities."""
+    """Replace item_participants for an item via traveler_ids or exclude_traveler_names."""
     async with begin_immediate(db):
         async with db.execute(
             "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
@@ -112,8 +147,31 @@ async def set_item_participants(
         if row is None:
             raise LedgerError(f"Item not found: {item_id}")
 
+        trip_id = row["trip_id"]
+        trip_travelers = await _fetch_travelers(db, trip_id)
+
+        if traveler_ids is not None:
+            deduped = list(dict.fromkeys(str(tid) for tid in traveler_ids))
+        elif exclude_traveler_names:
+            excluded_ids: set[str] = set()
+            for raw_name in exclude_traveler_names:
+                matched_id = _match_traveler_by_name(str(raw_name), trip_travelers)
+                if matched_id is None:
+                    raise LedgerError(
+                        f"Traveler {raw_name!r} not found on trip {trip_id}"
+                    )
+                excluded_ids.add(matched_id)
+            deduped = [
+                t["traveler_id"]
+                for t in trip_travelers
+                if t["traveler_id"] not in excluded_ids
+            ]
+            if not deduped:
+                raise LedgerError("Cannot exclude all travelers from an item")
+        else:
+            deduped = [t["traveler_id"] for t in trip_travelers]
+
         await db.execute("DELETE FROM item_participants WHERE item_id = ?", (item_id,))
-        deduped = list(dict.fromkeys(str(tid) for tid in traveler_ids))
         for tid in deduped:
             await db.execute(
                 "INSERT INTO item_participants (item_id, traveler_id) VALUES (?, ?)",

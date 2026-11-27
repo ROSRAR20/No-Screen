@@ -27,9 +27,11 @@ from backend.ledger import (
 from backend.mcp_server import (
     AppContext,
     add_travelers as mcp_add_travelers,
+    commit_hold as mcp_commit_hold,
     compute_group_split as mcp_compute_group_split,
     mcp,
     send_confirmation_email as mcp_send_confirmation_email,
+    set_item_participants as mcp_set_item_participants,
 )
 
 
@@ -236,3 +238,85 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
 
     async with db.execute("SELECT COUNT(*) FROM email_receipts WHERE trip_id = 'trip-mail'") as cur:
         assert (await cur.fetchone())[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_set_item_participants_by_name_and_idempotent_commit(db):
+    """MCP set_item_participants supports exclude_traveler_names and commit_hold is idempotent."""
+    tools = await mcp.list_tools()
+    by_name = {t.name: t for t in tools}
+    assert "set_item_participants" in by_name
+    ann = by_name["set_item_participants"].annotations
+    assert ann is not None
+    assert ann.read_only_hint is False
+    assert ann.destructive_hint is False
+    assert ann.idempotent_hint is True
+    assert ann.open_world_hint is False
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+
+    await create_trip(db, "trip-opt", "Goa", 3_000_000, "init-opt")
+    await mcp_add_travelers(
+        ctx,
+        trip_id="trip-opt",
+        travelers=[
+            {"traveler_id": "t-alden", "name": "Alden", "email": "alden@example.com", "split_weight": 1},
+            {"traveler_id": "t-riya", "name": "Riya", "email": "riya@example.com", "split_weight": 1},
+            {"traveler_id": "t-kabir", "name": "Kabir", "email": "kabir@example.com", "split_weight": 1},
+        ],
+    )
+
+    # Shared hotel: 600,000 -> 200,000 each
+    await hold_item(
+        db,
+        trip_id="trip-opt",
+        item_id="htl-opt",
+        category="HOTEL",
+        title="The Verandah Goa",
+        price_paise=600_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-htl-opt",
+        expected_version=1,
+    )
+    first_commit = await mcp_commit_hold(ctx, "trip-opt", "htl-opt", "commit-htl-opt", expected_version=2)
+    second_commit = await mcp_commit_hold(ctx, "trip-opt", "htl-opt", "commit-htl-opt", expected_version=2)
+    assert first_commit["item"]["pnr"] == second_commit["item"]["pnr"]
+    assert second_commit["ledger"]["net_committed_paise"] == 600_000
+
+    # Activity where Alden opts out by lowercase/fuzzy name: 300,000 -> Riya & Kabir pay 150,000 each
+    await hold_item(
+        db,
+        trip_id="trip-opt",
+        item_id="act-opt",
+        category="ACTIVITY",
+        title="Goa Street Food Trail",
+        price_paise=300_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-11T11:30:00+05:30",
+        end_iso="2026-12-11T14:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-act-opt",
+        expected_version=3,
+    )
+    await mcp_commit_hold(ctx, "trip-opt", "act-opt", "commit-act-opt", expected_version=4)
+
+    part_res = await mcp_set_item_participants(
+        ctx,
+        item_id="act-opt",
+        exclude_traveler_names=["aldon"],
+    )
+    assert part_res["participant_ids"] == ["t-kabir", "t-riya"]
+    assert [t["name"] for t in part_res["excluded_travelers"]] == ["Alden"]
+
+    split_dict = await mcp_compute_group_split(ctx, trip_id="trip-opt")
+    summary = await get_ledger_summary(db, "trip-opt")
+    assert split_dict["total_reconciled_paise"] == summary["net_committed_paise"]
+    assert sum(t["owed_paise"] for t in split_dict["travelers"]) == summary["net_committed_paise"]
+
+    owed_by_id = {t["traveler_id"]: t["owed_paise"] for t in split_dict["travelers"]}
+    assert owed_by_id["t-alden"] == 200_000
+    assert owed_by_id["t-riya"] == 350_000
+    assert owed_by_id["t-kabir"] == 350_000

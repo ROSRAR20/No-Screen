@@ -20,8 +20,10 @@ from backend.decision import (
 )
 from backend.emailer import send_confirmation_email as _send_confirmation_email
 from backend.group import (
+    _fetch_travelers,
     add_travelers as _add_travelers,
     compute_group_split as _compute_group_split,
+    set_item_participants as _set_item_participants,
 )
 from backend.itinerary import (
     apply_itinerary_change as _apply_itinerary_change,
@@ -382,6 +384,55 @@ async def add_travelers(
     """Add or update travelers and their split weights/personal caps for a trip."""
     try:
         return await _add_travelers(_get_db(ctx), trip_id=trip_id, travelers=travelers)
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def set_item_participants(
+    ctx: Context,
+    item_id: str,
+    traveler_ids: list[str] | None = None,
+    exclude_traveler_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Set who participates in an item using traveler_ids or exclude_traveler_names."""
+    try:
+        db = _get_db(ctx)
+        included_ids = await _set_item_participants(
+            db,
+            item_id=item_id,
+            traveler_ids=traveler_ids,
+            exclude_traveler_names=exclude_traveler_names,
+        )
+        async with db.execute(
+            "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
+            (item_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        trip_id = row["trip_id"]
+        all_travelers = await _fetch_travelers(db, trip_id)
+        included_set = set(included_ids)
+        return {
+            "item_id": item_id,
+            "participant_ids": included_ids,
+            "included_travelers": [
+                {"traveler_id": t["traveler_id"], "name": t["name"]}
+                for t in all_travelers
+                if t["traveler_id"] in included_set
+            ],
+            "excluded_travelers": [
+                {"traveler_id": t["traveler_id"], "name": t["name"]}
+                for t in all_travelers
+                if t["traveler_id"] not in included_set
+            ],
+        }
     except Exception as exc:
         _raise_tool_error(exc)
 
