@@ -384,6 +384,88 @@ async def test_multimodal_train_bus_transfer_and_locality_filtering(db):
     )
     assert len(hotel_loc_res.options) >= 1
     for opt in hotel_loc_res.options:
-        assert hotels_by_id[opt.option_id]["locality"] == "North Goa"
-        assert "North Goa" in opt.spoken_summary
+        h = hotels_by_id[opt.option_id]
+        assert h["zone"] == "North Goa"
+        assert h["locality"] in opt.spoken_summary
         assert len(opt.spoken_summary.split()) < 12
+
+
+@pytest.mark.asyncio
+async def test_blr_goa_flights_after_8am_and_specific_goa_locality(db):
+    """Filtering BLR->GOA flights after 8 AM and Goa hotels by Panaji/Palolem works cleanly."""
+    await create_trip(db, "trip-live5", "Goa", 10_000_000, "init-live5")
+
+    await record_rejection_note(
+        db,
+        trip_id="trip-live5",
+        category="FLIGHT",
+        constraint_type="hard_filter",
+        field="departure_hour",
+        operator="gte",
+        value=8.0,
+        raw_quote="after 8 AM",
+    )
+    flt_res = await search_top_three_options(
+        db,
+        trip_id="trip-live5",
+        category="FLIGHT",
+        destination="Goa",
+        origin="Bengaluru",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+        travelers_count=2,
+    )
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    assert len(flt_res.options) == 3
+    for opt in flt_res.options:
+        assert flights_by_id[opt.option_id]["departure_hour"] >= 8.0
+
+    # Specific neighborhood locality filter: Panaji
+    await record_rejection_note(
+        db,
+        trip_id="trip-live5",
+        category="HOTEL",
+        constraint_type="hard_filter",
+        field="locality",
+        operator="eq",
+        value="Panaji",
+        raw_quote="Panaji only",
+    )
+    panaji_res = await search_top_three_options(
+        db,
+        trip_id="trip-live5",
+        category="HOTEL",
+        destination="Goa",
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        nights=2,
+    )
+    hotels_by_id = {h["option_id"]: h for h in get_hotels("Goa")}
+    assert len(panaji_res.options) >= 1
+    for opt in panaji_res.options:
+        assert hotels_by_id[opt.option_id]["locality"] == "Panaji"
+
+    # Specific neighborhood locality filter: Palolem
+    await create_trip(db, "trip-palolem", "Goa", 10_000_000, "init-palolem")
+    await record_rejection_note(
+        db,
+        trip_id="trip-palolem",
+        category="HOTEL",
+        constraint_type="hard_filter",
+        field="locality",
+        operator="eq",
+        value="Palolem",
+        raw_quote="Palolem only",
+    )
+    palolem_res = await search_top_three_options(
+        db,
+        trip_id="trip-palolem",
+        category="HOTEL",
+        destination="Goa",
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        nights=2,
+    )
+    assert len(palolem_res.options) >= 1
+    for opt in palolem_res.options:
+        assert hotels_by_id[opt.option_id]["locality"] == "Palolem"

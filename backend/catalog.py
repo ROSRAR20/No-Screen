@@ -94,16 +94,14 @@ def _build_flights_for_route(
         ("IndiGo", "6E-101", 5.25, base_mins, 0, int(base_paise * 0.78), 2500, False, ["Early red-eye", "Non-stop"]),
         ("Air India Express", "IX-204", 5.75, base_mins + 10, 0, int(base_paise * 0.82), 2000, False, ["Budget morning", "Non-stop"]),
         ("Akasa Air", "QP-309", 6.5, base_mins + 5, 0, int(base_paise * 0.86), 1500, False, ["Dawn departure", "Non-stop"]),
-        # 2 1-stop layovers (cheaper/mid, longer duration)
-        ("IndiGo", "6E-412", 8.5, base_mins + 95, 1, int(base_paise * 0.90), 1500, False, ["1-stop layover", "Morning"]),
-        ("Air India", "AI-518", 11.25, base_mins + 115, 1, int(base_paise * 0.95), 1000, False, ["1-stop", "Free meal"]),
-        # 3 mid-morning / afternoon nonstops
-        ("Akasa Air", "QP-622", 9.25, base_mins, 0, int(base_paise * 1.05), 1000, False, ["Mid-morning", "Non-stop"]),
-        ("IndiGo", "6E-735", 10.5, base_mins - 5, 0, int(base_paise * 1.12), 1000, False, ["Fastest non-stop", "On-time"]),
-        ("Air India", "AI-840", 14.0, base_mins, 0, int(base_paise * 1.20), 500, True, ["Afternoon non-stop", "Baggage 25kg"]),
-        # 2 premium flexible fares
+        # 7 full-day flights (>= 8.0) across budget, balanced, and convenience tiers
+        ("IndiGo", "6E-412", 8.5, base_mins + 95, 1, int(base_paise * 0.88), 1500, False, ["1-stop layover", "Morning budget"]),
+        ("Akasa Air", "QP-622", 10.5, base_mins, 0, int(base_paise * 1.02), 1000, False, ["Mid-morning", "Non-stop"]),
+        ("Air India", "AI-518", 12.25, base_mins + 115, 1, int(base_paise * 0.94), 1000, False, ["Midday 1-stop", "Free meal"]),
+        ("IndiGo", "6E-735", 14 + 40 / 60, base_mins - 5, 0, int(base_paise * 1.12), 1000, False, ["Fastest non-stop", "Afternoon"]),
+        ("Air India", "AI-840", 17 + 20 / 60, base_mins, 0, int(base_paise * 1.20), 500, True, ["Evening non-stop", "Baggage 25kg"]),
+        ("IndiGo", "6E-990", 20.25, base_mins, 0, int(base_paise * 1.30), 250, True, ["Night non-stop", "Stretch seat"]),
         ("Air India", "AI-901", 9.75, base_mins - 5, 0, int(base_paise * 1.45), 0, True, ["Zero cancel fee", "Flexible"]),
-        ("IndiGo", "6E-990", 16.5, base_mins, 0, int(base_paise * 1.35), 250, True, ["Stretch seat", "Low cancel fee"]),
     ]
     flights: list[dict[str, Any]] = []
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
@@ -144,19 +142,66 @@ def _build_flights() -> list[dict[str, Any]]:
     return flights
 
 
-_DEST_LOCALITIES: dict[str, list[str]] = {
-    "GOA": ["North Goa", "South Goa", "Central"],
-    "JAI": ["Pink City", "Amer Road", "Central"],
-    "COK": ["Fort Kochi", "Marine Drive", "Central"],
-    "COORG": ["Madikeri", "Kushalnagar", "Central"],
+_DEST_LOCALITIES: dict[str, list[tuple[str, str]]] = {
+    "GOA": [
+        ("Baga", "North Goa"),
+        ("Calangute", "North Goa"),
+        ("Anjuna", "North Goa"),
+        ("Panaji", "Central"),
+        ("Candolim", "North Goa"),
+        ("Colva", "South Goa"),
+        ("Palolem", "South Goa"),
+        ("Margao", "South Goa"),
+    ],
+    "JAI": [
+        ("MI Road", "Central"),
+        ("Bani Park", "Central"),
+        ("Pink City", "Central"),
+        ("Amer Road", "North Jaipur"),
+        ("Malviya Nagar", "South Jaipur"),
+        ("C-Scheme", "Central"),
+        ("Vaishali Nagar", "West Jaipur"),
+        ("Kukas", "North Jaipur"),
+    ],
+    "COK": [
+        ("Fort Kochi", "West Kochi"),
+        ("Marine Drive", "Central"),
+        ("Mattancherry", "West Kochi"),
+        ("Ernakulam", "Central"),
+        ("Edappally", "North Kochi"),
+        ("Willingdon Island", "Central"),
+        ("Vypeen", "North Kochi"),
+        ("Kakkanad", "East Kochi"),
+    ],
+    "COORG": [
+        ("Madikeri", "Central"),
+        ("Kushalnagar", "North Coorg"),
+        ("Virajpet", "South Coorg"),
+        ("Pollibetta", "South Coorg"),
+        ("Somwarpet", "North Coorg"),
+        ("Suntikoppa", "Central"),
+        ("Gonikoppal", "South Coorg"),
+        ("Siddapur", "Central"),
+    ],
+}
+
+LOCALITY_TO_ZONE: dict[str, str] = {
+    loc.lower(): zone
+    for entries in _DEST_LOCALITIES.values()
+    for loc, zone in entries
 }
 
 
-def _locality_for(code: str, label: str, idx: int) -> str:
+def _locality_and_zone_for(code: str, label: str, idx: int) -> tuple[str, str]:
     locs = _DEST_LOCALITIES.get(code)
     if locs:
         return locs[idx % len(locs)]
-    fallback = [f"North {label}", f"South {label}", "Central"]
+    fallback = [
+        (f"{label} Old Town", "Central"),
+        (f"North {label}", f"North {label}"),
+        (f"South {label}", f"South {label}"),
+        (f"{label} Center", "Central"),
+    ]
     return fallback[idx % len(fallback)]
 
 
@@ -308,13 +353,15 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
     ]
     hotels: list[dict[str, Any]] = []
     for idx, (ptype, title, rating, dist, price, fee_bps, amenities, hl) in enumerate(specs, start=1):
+        loc, zone = _locality_and_zone_for(code, label, idx - 1)
         hotels.append(
             {
                 "option_id": f"HTL-{code}-{idx:02d}",
                 "category": "HOTEL",
                 "destination": code,
                 "property_type": ptype,
-                "locality": _locality_for(code, label, idx - 1),
+                "locality": loc,
+                "zone": zone,
                 "rating": rating,
                 "distance_to_center_km": dist,
                 "price_per_night_paise": price,
@@ -354,13 +401,15 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
     ]
     activities: list[dict[str, Any]] = []
     for idx, (atype, start_hr, dur, price, fee_bps, rating, title, hl) in enumerate(specs, start=1):
+        loc, zone = _locality_and_zone_for(code, label, idx - 1)
         activities.append(
             {
                 "option_id": f"ACT-{code}-{idx:02d}",
                 "category": "ACTIVITY",
                 "destination": code,
                 "activity_type": atype,
-                "locality": _locality_for(code, label, idx - 1),
+                "locality": loc,
+                "zone": zone,
                 "start_hour": start_hr,
                 "duration_mins": dur,
                 "price_paise": price,

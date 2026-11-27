@@ -59,8 +59,31 @@ def _format_rupees(paise: int) -> str:
     return f"₹{paise / 100:,.2f}"
 
 
+def _matches_locality_or_zone(item: dict[str, Any], target: Any, operator: str) -> bool:
+    loc = str(item.get("locality", "")).strip().lower()
+    zone = str(item.get("zone", "")).strip().lower()
+    if isinstance(target, (list, tuple, set)):
+        targets = {str(t).strip().lower() for t in target}
+        if operator == "not_in":
+            return loc not in targets and zone not in targets
+        return loc in targets or zone in targets
+
+    tgt = str(target).strip().lower()
+    matched = (loc == tgt) or (zone == tgt)
+    if operator == "eq":
+        return matched
+    if operator == "neq":
+        return not matched
+    if operator == "contains":
+        return tgt in loc or tgt in zone
+    return matched
+
+
 def _matches_constraint(item: dict[str, Any], field: str, operator: str, target: Any) -> bool:
     """Return True if item satisfies the constraint (i.e. passes hard_filter / avoids soft_penalty)."""
+    if field in ("locality", "zone") and ("locality" in item or "zone" in item):
+        if operator in ("eq", "neq", "not_in", "contains"):
+            return _matches_locality_or_zone(item, target, operator)
     if field not in item:
         return True
     val = item[field]

@@ -15,6 +15,12 @@ load_dotenv()
 
 logger = logging.getLogger("hipb.voice_agent")
 
+DEFAULT_GROQ_MODELS = (
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+)
+
 
 class TravelBookingAgent(Agent):
     """Voice-first travel booking agent backed by the MCP server."""
@@ -28,28 +34,60 @@ def _build_llm():
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
 
-    if groq_key and gemini_key:
-        groq_llm = groq.LLM(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
-        gemini_llm = google.LLM(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-            api_key=gemini_key,
-        )
-        ordered = [gemini_llm, groq_llm] if provider == "gemini" else [groq_llm, gemini_llm]
-        return llm.FallbackAdapter(ordered, attempt_timeout=10.0, max_retry_per_llm=1)
+    raw_models = os.getenv("GROQ_MODELS", "").strip()
+    groq_models = (
+        [m.strip() for m in raw_models.split(",") if m.strip()]
+        if raw_models
+        else list(DEFAULT_GROQ_MODELS)
+    )
 
-    if provider == "gemini" or (gemini_key and not groq_key):
-        return google.LLM(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-            api_key=gemini_key or None,
+    ordered_llms: list[llm.LLM] = []
+    ordered_names: list[str] = []
+
+    if provider == "gemini" and gemini_key:
+        ordered_llms.append(
+            google.LLM(
+                model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                api_key=gemini_key,
+            )
         )
-    return groq.LLM(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
+        ordered_names.append("gemini")
+
+    if groq_key:
+        for model_id in groq_models:
+            ordered_llms.append(groq.LLM(model=model_id))
+            ordered_names.append(f"groq:{model_id}")
+
+    if provider != "gemini" and gemini_key:
+        ordered_llms.append(
+            google.LLM(
+                model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                api_key=gemini_key,
+            )
+        )
+        ordered_names.append("gemini")
+
+    if not ordered_llms:
+        raise RuntimeError(
+            "No LLM API key found. Set GROQ_API_KEY and/or GEMINI_API_KEY in .env."
+        )
+
+    logger.info("Configured LLM fallback order: %s", " -> ".join(ordered_names))
+    if len(ordered_llms) == 1:
+        return ordered_llms[0]
+
+    return llm.FallbackAdapter(
+        ordered_llms,
+        attempt_timeout=10.0,
+        max_retry_per_llm=1,
+    )
 
 
 async def entrypoint(ctx: JobContext) -> None:
     """LiveKit worker entrypoint wiring VAD, STT, LLM, TTS, and MCP tools."""
     await ctx.connect()
 
-    mcp_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
+    mcp_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8765/mcp")
     session = AgentSession(
         vad=silero.VAD.load(min_speech_duration=0.25, activation_threshold=0.65),
         stt=deepgram.STT(
@@ -60,9 +98,16 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=_build_llm(),
         tts=deepgram.TTS(model="aura-2-thalia-en"),
         mcp_servers=[mcp.MCPServerHTTP(url=mcp_url)],
+        max_tool_steps=6,
         preemptive_generation=False,
+        min_interruption_duration=0.6,
         min_interruption_words=2,
     )
+
+    @session.on("user_input_transcribed")
+    def _on_user_input_transcribed(ev) -> None:
+        if getattr(ev, "is_final", False):
+            logger.info("[USER HEARD]: %s", getattr(ev, "transcript", ""))
 
     @session.on("conversation_item_added")
     def _on_conversation_item_added(ev) -> None:
