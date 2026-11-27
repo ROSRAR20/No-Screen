@@ -25,17 +25,23 @@ class TravelBookingAgent(Agent):
 
 def _build_llm():
     provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
-    has_groq = bool(os.getenv("GROQ_API_KEY", "").strip())
-    has_google = bool(os.getenv("GOOGLE_API_KEY", "").strip())
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip()
 
-    if has_groq and has_google:
+    if groq_key and gemini_key:
         groq_llm = groq.LLM(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
-        gemini_llm = google.LLM(model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+        gemini_llm = google.LLM(
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            api_key=gemini_key,
+        )
         ordered = [gemini_llm, groq_llm] if provider == "gemini" else [groq_llm, gemini_llm]
-        return llm.FallbackAdapter(ordered)
+        return llm.FallbackAdapter(ordered, attempt_timeout=10.0, max_retry_per_llm=1)
 
-    if provider == "gemini" or (has_google and not has_groq):
-        return google.LLM(model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+    if provider == "gemini" or (gemini_key and not groq_key):
+        return google.LLM(
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            api_key=gemini_key or None,
+        )
     return groq.LLM(model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
 
 
@@ -45,7 +51,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     mcp_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
     session = AgentSession(
-        vad=silero.VAD.load(),
+        vad=silero.VAD.load(min_speech_duration=0.25, activation_threshold=0.65),
         stt=deepgram.STT(
             model="nova-3",
             language="en-IN",
@@ -55,6 +61,7 @@ async def entrypoint(ctx: JobContext) -> None:
         tts=deepgram.TTS(model="aura-2-thalia-en"),
         mcp_servers=[mcp.MCPServerHTTP(url=mcp_url)],
         preemptive_generation=False,
+        min_interruption_words=2,
     )
 
     @session.on("conversation_item_added")

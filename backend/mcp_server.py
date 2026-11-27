@@ -18,6 +18,11 @@ from backend.decision import (
     record_rejection_note as _record_rejection_note,
     search_top_three_options as _search_top_three_options,
 )
+from backend.emailer import send_confirmation_email as _send_confirmation_email
+from backend.group import (
+    add_travelers as _add_travelers,
+    compute_group_split as _compute_group_split,
+)
 from backend.itinerary import (
     apply_itinerary_change as _apply_itinerary_change,
     get_itinerary_and_ledger as _get_itinerary_and_ledger,
@@ -357,6 +362,72 @@ async def get_itinerary_and_ledger(
     """Read back full itinerary items, ledger summary, rejection notes, and version."""
     try:
         return await _get_itinerary_and_ledger(_get_db(ctx), trip_id=trip_id)
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def add_travelers(
+    ctx: Context,
+    trip_id: str,
+    travelers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Add or update travelers and their split weights/personal caps for a trip."""
+    try:
+        return await _add_travelers(_get_db(ctx), trip_id=trip_id, travelers=travelers)
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        openWorldHint=False,
+    )
+)
+async def compute_group_split(
+    ctx: Context,
+    trip_id: str,
+) -> dict[str, Any]:
+    """Compute per-traveler Hamilton splits reconciled against net_committed_paise."""
+    try:
+        result = await _compute_group_split(_get_db(ctx), trip_id=trip_id)
+        return result.model_dump()
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    )
+)
+async def send_confirmation_email(
+    ctx: Context,
+    trip_id: str,
+    recipient_email: str,
+    idempotency_key: str,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Send (or dry-run) a verified itinerary and Hamilton split confirmation email."""
+    try:
+        return await _send_confirmation_email(
+            _get_db(ctx),
+            trip_id=trip_id,
+            recipient_email=recipient_email,
+            idempotency_key=idempotency_key,
+            dry_run=dry_run,
+        )
     except Exception as exc:
         _raise_tool_error(exc)
 

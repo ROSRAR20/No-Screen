@@ -1,0 +1,358 @@
+"""Group fairness, personal budget dealbreakers, and Hamilton split engine."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import aiosqlite
+from pydantic import BaseModel, Field
+
+from backend.db import begin_immediate
+from backend.ledger import LedgerError, _fetch_trip, get_ledger_summary, hamilton_split
+
+
+class TravelerSplit(BaseModel):
+    traveler_id: str
+    name: str
+    email: str
+    split_weight: int
+    owed_paise: int
+    max_personal_budget_paise: int | None = None
+    over_personal_cap: bool = False
+    breakdown: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GroupSplitResult(BaseModel):
+    trip_id: str
+    total_reconciled_paise: int
+    travelers: list[TravelerSplit] = Field(default_factory=list)
+
+
+def _format_rupees(paise: int) -> str:
+    if paise % 100 == 0:
+        return f"₹{paise // 100:,}"
+    return f"₹{paise / 100:,.2f}"
+
+
+async def _fetch_travelers(db: aiosqlite.Connection, trip_id: str) -> list[dict[str, Any]]:
+    async with db.execute(
+        "SELECT traveler_id, trip_id, name, email, split_weight, "
+        "max_personal_budget_paise, preferences_json "
+        "FROM travelers WHERE trip_id = ? ORDER BY traveler_id ASC",
+        (trip_id,),
+    ) as cur:
+        rows = await cur.fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["preferences"] = json.loads(item["preferences_json"] or "{}")
+        result.append(item)
+    return result
+
+
+async def add_travelers(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    travelers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Insert or update travelers for a trip and return all persisted travelers."""
+    await _fetch_trip(db, trip_id)
+
+    async with begin_immediate(db):
+        for t in travelers:
+            tid = str(t["traveler_id"])
+            name = str(t["name"])
+            email = str(t["email"])
+            weight = int(t.get("split_weight", 1))
+            if weight <= 0:
+                raise LedgerError(f"split_weight must be positive for traveler {tid}")
+            max_cap = t.get("max_personal_budget_paise")
+            max_cap_val = int(max_cap) if max_cap is not None else None
+            prefs = t.get("preferences")
+            if prefs is None:
+                raw_prefs = t.get("preferences_json", "{}")
+                prefs_json = raw_prefs if isinstance(raw_prefs, str) else json.dumps(raw_prefs)
+            else:
+                prefs_json = prefs if isinstance(prefs, str) else json.dumps(prefs)
+
+            await db.execute(
+                """
+                INSERT INTO travelers (
+                    traveler_id, trip_id, name, email, split_weight,
+                    max_personal_budget_paise, preferences_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(traveler_id) DO UPDATE SET
+                    trip_id = excluded.trip_id,
+                    name = excluded.name,
+                    email = excluded.email,
+                    split_weight = excluded.split_weight,
+                    max_personal_budget_paise = excluded.max_personal_budget_paise,
+                    preferences_json = excluded.preferences_json
+                """,
+                (tid, trip_id, name, email, weight, max_cap_val, prefs_json),
+            )
+
+    return await _fetch_travelers(db, trip_id)
+
+
+async def set_item_participants(
+    db: aiosqlite.Connection,
+    item_id: str,
+    traveler_ids: list[str],
+) -> list[str]:
+    """Replace item_participants for an item so travelers can opt out of activities."""
+    async with begin_immediate(db):
+        async with db.execute(
+            "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
+            (item_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            raise LedgerError(f"Item not found: {item_id}")
+
+        await db.execute("DELETE FROM item_participants WHERE item_id = ?", (item_id,))
+        deduped = list(dict.fromkeys(str(tid) for tid in traveler_ids))
+        for tid in deduped:
+            await db.execute(
+                "INSERT INTO item_participants (item_id, traveler_id) VALUES (?, ?)",
+                (item_id, tid),
+            )
+
+    async with db.execute(
+        "SELECT traveler_id FROM item_participants WHERE item_id = ? ORDER BY traveler_id ASC",
+        (item_id,),
+    ) as cur:
+        return [r["traveler_id"] for r in await cur.fetchall()]
+
+
+async def compute_group_split(db: aiosqlite.Connection, trip_id: str) -> GroupSplitResult:
+    """Compute exact per-traveler Hamilton splits matching net_committed_paise."""
+    await _fetch_trip(db, trip_id)
+    summary = await get_ledger_summary(db, trip_id)
+    net_committed_paise = int(summary["net_committed_paise"])
+
+    travelers = await _fetch_travelers(db, trip_id)
+    if not travelers:
+        return GroupSplitResult(
+            trip_id=trip_id,
+            total_reconciled_paise=0,
+            travelers=[],
+        )
+
+    travelers_by_id = {t["traveler_id"]: t for t in travelers}
+    owed_map: dict[str, int] = {t["traveler_id"]: 0 for t in travelers}
+    breakdowns: dict[str, list[dict[str, Any]]] = {t["traveler_id"]: [] for t in travelers}
+
+    async with db.execute(
+        "SELECT item_id, title, status, price_paise FROM itinerary_items "
+        "WHERE trip_id = ? ORDER BY start_iso ASC, item_id ASC",
+        (trip_id,),
+    ) as cur:
+        items = [dict(r) for r in await cur.fetchall()]
+    items_by_id = {i["item_id"]: i for i in items}
+
+    async with db.execute(
+        "SELECT ip.item_id, ip.traveler_id "
+        "FROM item_participants ip "
+        "JOIN itinerary_items ii ON ii.item_id = ip.item_id "
+        "WHERE ii.trip_id = ?",
+        (trip_id,),
+    ) as cur:
+        part_rows = await cur.fetchall()
+
+    participants_by_item: dict[str, list[str]] = {}
+    for row in part_rows:
+        participants_by_item.setdefault(row["item_id"], []).append(row["traveler_id"])
+
+    def _weights_for_item(item_id: str) -> dict[str, int]:
+        tids = [tid for tid in participants_by_item.get(item_id, []) if tid in travelers_by_id]
+        if not tids:
+            tids = list(travelers_by_id.keys())
+        return {tid: int(travelers_by_id[tid]["split_weight"]) for tid in tids}
+
+    # 1. Split active (CONFIRMED/MODIFIED) item prices
+    for item in items:
+        if item["status"] in ("CONFIRMED", "MODIFIED") and int(item["price_paise"]) > 0:
+            weights = _weights_for_item(item["item_id"])
+            shares = hamilton_split(int(item["price_paise"]), weights)
+            for tid, share in shares.items():
+                owed_map[tid] += share
+                breakdowns[tid].append(
+                    {
+                        "item_id": item["item_id"],
+                        "title": item["title"],
+                        "charge_type": "BOOKING",
+                        "share_paise": share,
+                    }
+                )
+
+    # 2. Split any CANCEL_FEE ledger entries across that item's participants
+    async with db.execute(
+        "SELECT item_id, amount_paise FROM ledger_entries "
+        "WHERE trip_id = ? AND entry_type = 'CANCEL_FEE' ORDER BY entry_id ASC",
+        (trip_id,),
+    ) as cur:
+        fee_rows = await cur.fetchall()
+
+    for row in fee_rows:
+        fee_amt = int(row["amount_paise"])
+        if fee_amt <= 0:
+            continue
+        iid = row["item_id"]
+        if iid and iid in items_by_id:
+            weights = _weights_for_item(iid)
+            title = items_by_id[iid]["title"]
+        else:
+            weights = {t["traveler_id"]: int(t["split_weight"]) for t in travelers}
+            title = "Trip fee"
+        shares = hamilton_split(fee_amt, weights)
+        for tid, share in shares.items():
+            owed_map[tid] += share
+            breakdowns[tid].append(
+                {
+                    "item_id": iid,
+                    "title": title,
+                    "charge_type": "CANCEL_FEE",
+                    "share_paise": share,
+                }
+            )
+
+    total_reconciled = sum(owed_map.values())
+    assert total_reconciled == net_committed_paise, (
+        f"Group split {total_reconciled} != net_committed_paise {net_committed_paise}"
+    )
+
+    split_list = [
+        TravelerSplit(
+            traveler_id=t["traveler_id"],
+            name=t["name"],
+            email=t["email"],
+            split_weight=int(t["split_weight"]),
+            owed_paise=owed_map[t["traveler_id"]],
+            max_personal_budget_paise=t["max_personal_budget_paise"],
+            over_personal_cap=(
+                t["max_personal_budget_paise"] is not None
+                and owed_map[t["traveler_id"]] > int(t["max_personal_budget_paise"])
+            ),
+            breakdown=breakdowns[t["traveler_id"]],
+        )
+        for t in travelers
+    ]
+
+    return GroupSplitResult(
+        trip_id=trip_id,
+        total_reconciled_paise=total_reconciled,
+        travelers=split_list,
+    )
+
+
+def _option_total_paise(opt: dict[str, Any], nights: int, traveler_count: int) -> int:
+    if "total_price_paise" in opt:
+        return int(opt["total_price_paise"])
+    if "_total_price_paise" in opt:
+        return int(opt["_total_price_paise"])
+    cat = str(opt.get("category", "")).upper()
+    if cat == "HOTEL" or "price_per_night_paise" in opt:
+        return int(opt["price_per_night_paise"]) * max(1, nights)
+    if cat == "TRANSFER":
+        return int(opt["price_paise"])
+    return int(opt["price_paise"]) * max(1, traveler_count)
+
+
+def _violates_traveler_preferences(
+    opt: dict[str, Any], traveler: dict[str, Any]
+) -> str | None:
+    prefs: dict[str, Any] = traveler.get("preferences") or {}
+    amenities = set(opt.get("amenities") or [])
+
+    req_amenities = prefs.get("required_amenities", [])
+    if isinstance(req_amenities, str):
+        req_amenities = [req_amenities]
+    for req in req_amenities:
+        if "amenities" in opt and req not in amenities:
+            return f"{traveler['name']} requires {req}"
+
+    for key in ("veg_breakfast", "quiet_zone", "pool", "wifi", "free_cancellation"):
+        if prefs.get(key) is True and "amenities" in opt and key not in amenities:
+            return f"{traveler['name']} requires {key}"
+
+    excluded_types = prefs.get("excluded_property_types", [])
+    if opt.get("property_type") and opt["property_type"] in excluded_types:
+        return f"{traveler['name']} excluded {opt['property_type']}"
+
+    if prefs.get("no_hostels") is True and opt.get("property_type") == "hostel":
+        return f"{traveler['name']} excluded hostel"
+
+    min_rating = prefs.get("min_rating")
+    if min_rating is not None and "rating" in opt and float(opt["rating"]) < float(min_rating):
+        return f"{traveler['name']} requires rating >= {min_rating}"
+
+    return None
+
+
+async def filter_group_dealbreakers(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    candidate_options: list[dict[str, Any]],
+    nights: int = 1,
+    travelers_count: int | None = None,
+) -> dict[str, Any]:
+    """Enforce Average Without Misery: drop options violating any traveler's cap or hard preference."""
+    await _fetch_trip(db, trip_id)
+    travelers = await _fetch_travelers(db, trip_id)
+    if not travelers:
+        return {
+            "options": list(candidate_options),
+            "dropped_count": 0,
+            "dropped_reasons": [],
+            "group_fairness_note": "No group constraints configured.",
+        }
+
+    weights = {t["traveler_id"]: int(t["split_weight"]) for t in travelers}
+    eff_count = travelers_count if travelers_count is not None else len(travelers)
+
+    surviving: list[dict[str, Any]] = []
+    dropped_reasons: list[str] = []
+
+    for opt in candidate_options:
+        total_paise = _option_total_paise(opt, nights=nights, traveler_count=eff_count)
+        shares = hamilton_split(total_paise, weights)
+        label = opt.get("title") or opt.get("option_id") or "option"
+        blocker: str | None = None
+
+        for t in travelers:
+            tid = t["traveler_id"]
+            cap = t["max_personal_budget_paise"]
+            if cap is not None and shares[tid] > int(cap):
+                blocker = (
+                    f"{label} dropped: {t['name']}'s share {_format_rupees(shares[tid])} "
+                    f"exceeds personal cap {_format_rupees(int(cap))}"
+                )
+                break
+            pref_reason = _violates_traveler_preferences(opt, t)
+            if pref_reason:
+                blocker = f"{label} dropped: {pref_reason}"
+                break
+
+        if blocker:
+            dropped_reasons.append(blocker)
+        else:
+            surviving.append(opt)
+
+    dropped_count = len(candidate_options) - len(surviving)
+    if dropped_count == 0:
+        note = f"All {len(surviving)} options satisfy every traveler's budget cap and preferences."
+    else:
+        note = (
+            f"Dropped {dropped_count} option(s) for group fairness: "
+            + "; ".join(dropped_reasons)
+        )
+
+    return {
+        "options": surviving,
+        "dropped_count": dropped_count,
+        "dropped_reasons": dropped_reasons,
+        "group_fairness_note": note,
+    }

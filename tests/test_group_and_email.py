@@ -1,0 +1,238 @@
+"""Async pytest suite for group fairness, Hamilton split, email receipts, and MCP tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+
+from backend.catalog import get_hotels
+from backend.db import init_db
+from backend.emailer import send_confirmation_email
+from backend.group import (
+    add_travelers,
+    compute_group_split,
+    filter_group_dealbreakers,
+    set_item_participants,
+)
+from backend.ledger import (
+    cancel_item,
+    commit_hold,
+    create_trip,
+    get_ledger_summary,
+    hold_item,
+)
+from backend.mcp_server import (
+    AppContext,
+    add_travelers as mcp_add_travelers,
+    compute_group_split as mcp_compute_group_split,
+    mcp,
+    send_confirmation_email as mcp_send_confirmation_email,
+)
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path: Path):
+    """Create a temporary file-backed SQLite database (WAL mode enabled)."""
+    db_file = tmp_path / "test_group_email.sqlite3"
+    conn = await init_db(db_file)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_group_hamilton_split_uneven_weights_opt_out_and_cancel_fee(db):
+    """3 travelers (45/35/20) + 1 opt-out + cancel fee: sum(owed_paise) == net_committed_paise."""
+    await create_trip(db, "trip-grp", "Goa", 5_000_000, "init-grp")
+
+    travelers = await add_travelers(
+        db,
+        "trip-grp",
+        [
+            {"traveler_id": "t1", "name": "Asha", "email": "asha@example.com", "split_weight": 45},
+            {"traveler_id": "t2", "name": "Vikram", "email": "vikram@example.com", "split_weight": 35},
+            {"traveler_id": "t3", "name": "Meera", "email": "meera@example.com", "split_weight": 20},
+        ],
+    )
+    assert len(travelers) == 3
+
+    # Shared hotel (all 3 travelers): 1,000,001 paise -> tests exact remainder conservation
+    await hold_item(
+        db,
+        trip_id="trip-grp",
+        item_id="htl-grp",
+        category="HOTEL",
+        title="Saffron Courtyard Goa",
+        price_paise=1_000_001,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-htl-grp",
+        expected_version=1,
+    )
+    await commit_hold(db, "trip-grp", "htl-grp", "commit-htl-grp", expected_version=2)
+
+    # Activity where Meera (t3) opts out -> split across t1 (45) and t2 (35) only
+    await hold_item(
+        db,
+        trip_id="trip-grp",
+        item_id="act-grp",
+        category="ACTIVITY",
+        title="Scuba Diving",
+        price_paise=450_001,
+        cancel_fee_bps=0,
+        start_iso="2026-12-11T09:00:00+05:30",
+        end_iso="2026-12-11T12:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-act-grp",
+        expected_version=3,
+    )
+    await commit_hold(db, "trip-grp", "act-grp", "commit-act-grp", expected_version=4)
+    participants = await set_item_participants(db, "act-grp", ["t1", "t2"])
+    assert participants == ["t1", "t2"]
+
+    # Cancelled activity with 10% cancel fee where only t2 & t3 participated
+    await hold_item(
+        db,
+        trip_id="trip-grp",
+        item_id="act-cancel-grp",
+        category="ACTIVITY",
+        title="Parasailing",
+        price_paise=300_000,
+        cancel_fee_bps=1000,
+        start_iso="2026-12-11T15:00:00+05:30",
+        end_iso="2026-12-11T16:30:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-act-c",
+        expected_version=5,
+    )
+    await commit_hold(db, "trip-grp", "act-cancel-grp", "commit-act-c", expected_version=6)
+    await set_item_participants(db, "act-cancel-grp", ["t2", "t3"])
+    await cancel_item(db, "trip-grp", "act-cancel-grp", "cancel-act-c", expected_version=7)
+
+    split = await compute_group_split(db, "trip-grp")
+    summary = await get_ledger_summary(db, "trip-grp")
+
+    assert split.total_reconciled_paise == summary["net_committed_paise"]
+    assert sum(t.owed_paise for t in split.travelers) == summary["net_committed_paise"]
+
+    by_id = {t.traveler_id: t for t in split.travelers}
+    # t3 opted out of act-grp, so t3 should not have act-grp in breakdown
+    assert all(b["item_id"] != "act-grp" for b in by_id["t3"].breakdown)
+    assert any(b["item_id"] == "act-cancel-grp" and b["charge_type"] == "CANCEL_FEE" for b in by_id["t3"].breakdown)
+
+
+@pytest.mark.asyncio
+async def test_filter_group_dealbreakers_personal_cap_and_preferences(db):
+    """filter_group_dealbreakers drops options exceeding one traveler's cap and sets note."""
+    await create_trip(db, "trip-deal", "Goa", 5_000_000, "init-deal")
+    await add_travelers(
+        db,
+        "trip-deal",
+        [
+            {
+                "traveler_id": "a1",
+                "name": "Riya",
+                "email": "riya@example.com",
+                "split_weight": 1,
+                "max_personal_budget_paise": 250_000,  # ₹2,500 cap per hotel stay
+                "preferences": {"required_amenities": ["veg_breakfast"]},
+            },
+            {
+                "traveler_id": "a2",
+                "name": "Kabir",
+                "email": "kabir@example.com",
+                "split_weight": 1,
+                "max_personal_budget_paise": 1_000_000,
+            },
+        ],
+    )
+
+    hotels = get_hotels("Goa")
+    res = await filter_group_dealbreakers(db, "trip-deal", hotels, nights=2)
+
+    assert res["dropped_count"] > 0
+    assert "group fairness" in res["group_fairness_note"].lower()
+    # Every surviving hotel for 2 nights split equally must cost <= 250,000 per person (<= 500,000 total)
+    # and include veg_breakfast
+    for opt in res["options"]:
+        assert opt["price_per_night_paise"] * 2 <= 500_000
+        assert "veg_breakfast" in opt["amenities"]
+
+
+@pytest.mark.asyncio
+async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
+    """send_confirmation_email dry_run persists to email_receipts and MCP registers 3 new tools."""
+    tools = await mcp.list_tools()
+    by_name = {t.name: t for t in tools}
+
+    assert "add_travelers" in by_name
+    assert "compute_group_split" in by_name
+    assert "send_confirmation_email" in by_name
+
+    assert by_name["add_travelers"].annotations.read_only_hint is False
+    assert by_name["add_travelers"].annotations.idempotent_hint is True
+    assert by_name["compute_group_split"].annotations.read_only_hint is True
+    assert by_name["send_confirmation_email"].annotations.open_world_hint is True
+    assert by_name["send_confirmation_email"].annotations.idempotent_hint is True
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+
+    await create_trip(db, "trip-mail", "Goa", 2_000_000, "init-mail")
+    await mcp_add_travelers(
+        ctx,
+        trip_id="trip-mail",
+        travelers=[
+            {"traveler_id": "m1", "name": "Ananya", "email": "ananya@example.com", "split_weight": 1},
+            {"traveler_id": "m2", "name": "Dev", "email": "dev@example.com", "split_weight": 1},
+        ],
+    )
+    await hold_item(
+        db,
+        trip_id="trip-mail",
+        item_id="flt-mail",
+        category="FLIGHT",
+        title="IndiGo 6E-101",
+        price_paise=600_000,
+        cancel_fee_bps=1000,
+        start_iso="2026-12-10T09:00:00+05:30",
+        end_iso="2026-12-10T10:15:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-flt-mail",
+        expected_version=1,
+    )
+    committed = await commit_hold(db, "trip-mail", "flt-mail", "commit-flt-mail", expected_version=2)
+    pnr = committed["item"]["pnr"]
+
+    split_dict = await mcp_compute_group_split(ctx, trip_id="trip-mail")
+    assert split_dict["total_reconciled_paise"] == 600_000
+
+    receipt = await mcp_send_confirmation_email(
+        ctx,
+        trip_id="trip-mail",
+        recipient_email="ananya@example.com",
+        idempotency_key="rcpt-1",
+        dry_run=True,
+    )
+    assert receipt["receipt_id"] == "rcpt-1"
+    assert receipt["dry_run"] is True
+    assert pnr in receipt["text_body"]
+    assert "₹20,000 = ₹6,000 + ₹0 + ₹14,000" in receipt["text_body"]
+
+    # Idempotent retry returns identical receipt row without duplicate insert
+    retry = await send_confirmation_email(
+        db,
+        trip_id="trip-mail",
+        recipient_email="ananya@example.com",
+        idempotency_key="rcpt-1",
+        dry_run=True,
+    )
+    assert retry["provider_message_id"] == receipt["provider_message_id"]
+
+    async with db.execute("SELECT COUNT(*) FROM email_receipts WHERE trip_id = 'trip-mail'") as cur:
+        assert (await cur.fetchone())[0] == 1

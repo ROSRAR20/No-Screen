@@ -263,6 +263,9 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         "apply_itinerary_change",
         "cancel_itinerary_item",
         "get_itinerary_and_ledger",
+        "add_travelers",
+        "compute_group_split",
+        "send_confirmation_email",
     }
     assert set(by_name.keys()) == expected_tools
 
