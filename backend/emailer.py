@@ -17,7 +17,34 @@ import aiosqlite
 from backend.db import begin_immediate
 from backend.group import compute_group_split
 from backend.itinerary import get_itinerary_and_ledger
-from backend.ledger import IdempotencyConflictError
+from backend.ledger import IdempotencyConflictError, LedgerError
+
+_BLOCKED_EMAIL_DOMAINS = {
+    "example.com",
+    "example.org",
+    "example.net",
+    "test.com",
+    "invalid",
+    "localhost",
+}
+
+
+def _validate_recipient_email(email: str) -> str:
+    cleaned = email.strip()
+    if "@" not in cleaned or cleaned.startswith("@") or cleaned.endswith("@"):
+        raise LedgerError(f"Invalid recipient email address: {email!r}")
+    local, domain = cleaned.rsplit("@", 1)
+    domain_l = domain.lower()
+    if (
+        not local
+        or "." not in domain_l
+        or domain_l in _BLOCKED_EMAIL_DOMAINS
+        or domain_l.endswith((".example", ".test", ".invalid"))
+    ):
+        raise LedgerError(
+            f"Placeholder or invalid email domain rejected ({email!r}). Ask the user for their real email address."
+        )
+    return cleaned
 
 
 def _format_rupees(paise: int) -> str:
@@ -128,6 +155,7 @@ async def send_confirmation_email(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Build and send (or dry-run) a verified itinerary + Hamilton split receipt."""
+    recipient_email = _validate_recipient_email(recipient_email)
     state = await get_itinerary_and_ledger(db, trip_id)
     group_split = (await compute_group_split(db, trip_id)).model_dump()
 
@@ -153,12 +181,16 @@ async def send_confirmation_email(
             raise IdempotencyConflictError(
                 "Idempotency key reused for a different trip or recipient email"
             )
+        existing_dict = dict(existing)
+        is_mock = str(existing_dict.get("provider_message_id") or "").startswith("<mock-")
         return {
-            **dict(existing),
+            **existing_dict,
             "subject": subject,
             "text_body": text_body,
             "html_body": html_body,
-            "dry_run": dry_run,
+            "dry_run": dry_run or is_mock,
+            "delivery_status": "DRY_RUN" if (dry_run or is_mock) else "LIVE_SENT",
+            "smtp_error": None,
         }
 
     gmail_addr = os.getenv("GMAIL_ADDRESS", "").strip()
@@ -170,6 +202,7 @@ async def send_confirmation_email(
             f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8")
         ).hexdigest()[:12]
         provider_message_id = f"<mock-{digest}@hipb.local>"
+        delivery_status = "DRY_RUN"
     else:
         msg_id = f"<{uuid.uuid4().hex}@hipb.local>"
         msg = MIMEMultipart("alternative")
@@ -180,13 +213,27 @@ async def send_confirmation_email(
         msg.attach(MIMEText(text_body, "plain", "utf-8"))
         msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(gmail_addr, gmail_pass)
-            server.sendmail(gmail_addr, [recipient_email], msg.as_string())
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(gmail_addr, gmail_pass)
+                server.sendmail(gmail_addr, [recipient_email], msg.as_string())
+        except (smtplib.SMTPException, OSError) as exc:
+            return {
+                "receipt_id": receipt_id,
+                "trip_id": trip_id,
+                "recipient_email": recipient_email,
+                "provider_message_id": None,
+                "sent_at": None,
+                "subject": subject,
+                "dry_run": False,
+                "delivery_status": "FAILED",
+                "smtp_error": str(exc),
+            }
         provider_message_id = msg_id
+        delivery_status = "LIVE_SENT"
 
     sent_at = datetime.now(timezone.utc).isoformat()
     async with begin_immediate(db):
@@ -210,4 +257,6 @@ async def send_confirmation_email(
         "text_body": text_body,
         "html_body": html_body,
         "dry_run": use_dry_run,
+        "delivery_status": delivery_status,
+        "smtp_error": None,
     }

@@ -15,7 +15,7 @@ from backend.decision import (
     record_rejection_note,
     search_top_three_options,
 )
-from backend.ledger import commit_hold, create_trip, hold_item
+from backend.ledger import commit_hold, create_trip, hold_item, set_category_budgets
 
 
 @pytest_asyncio.fixture
@@ -469,3 +469,27 @@ async def test_blr_goa_flights_after_8am_and_specific_goa_locality(db):
     assert len(palolem_res.options) >= 1
     for opt in palolem_res.options:
         assert hotels_by_id[opt.option_id]["locality"] == "Palolem"
+
+
+@pytest.mark.asyncio
+async def test_category_budgets_filter_hotels_exceeding_hotel_cap(db):
+    """set_category_budgets enforces per-category rupee caps during search_top_three_options."""
+    await create_trip(db, "trip-catcap", "Goa", 10_000_000, "init-catcap")
+
+    # Cap HOTEL at ₹4,000 total (400,000 paise) for 2 nights (<= ₹2,000/night)
+    res_set = await set_category_budgets(db, "trip-catcap", {"HOTEL": 4000})
+    assert res_set["category_budgets_paise"]["HOTEL"] == 400_000
+
+    res = await search_top_three_options(
+        db,
+        trip_id="trip-catcap",
+        category="HOTEL",
+        destination="Goa",
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        nights=2,
+    )
+    assert len(res.options) == 3
+    for opt in res.options:
+        assert opt.total_price_paise <= 400_000
+    assert any("category budget cap" in s for s in res.dropped_summary)

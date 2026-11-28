@@ -44,6 +44,7 @@ from backend.ledger import (
     commit_hold as _commit_hold,
     create_trip as _create_trip,
     hold_item as _hold_item,
+    set_category_budgets as _set_category_budgets,
 )
 
 VALID_ITEM_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
@@ -257,6 +258,8 @@ async def hold_option(
             expected_version=expected_version,
         )
         res["hold_id"] = res["item"]["item_id"]
+        res["price_rupees"] = res["item"]["price_rupees"]
+        res["available_rupees"] = res["ledger"]["available_rupees"]
         return res
     except Exception as exc:
         _raise_tool_error(exc)
@@ -497,6 +500,33 @@ async def set_item_participants(
 
 @mcp.tool(
     annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def set_category_budgets(
+    ctx: Context,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    category_budgets_rupees: Annotated[
+        dict[str, float | int],
+        Field(description="Map of category (FLIGHT, TRAIN, BUS, HOTEL, ACTIVITY, TRANSFER) to max budget in rupees (e.g. {'FLIGHT': 15000, 'HOTEL': 12000})."),
+    ],
+) -> dict[str, Any]:
+    """Set per-category max budget caps in rupees so searches filter out options above each category's cap."""
+    try:
+        return await _set_category_budgets(
+            _get_db(ctx),
+            trip_id=trip_id,
+            category_budgets_rupees=category_budgets_rupees,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
         readOnlyHint=True,
         openWorldHint=False,
     )
@@ -504,10 +534,18 @@ async def set_item_participants(
 async def compute_group_split(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    redistribute_cap_overflow: Annotated[
+        bool,
+        Field(description="If True, cap any traveler exceeding max_personal_budget_paise and redistribute overflow across uncapped travelers using Hamilton's method."),
+    ] = False,
 ) -> dict[str, Any]:
     """Compute per-traveler integer-paise Hamilton splits reconciled exactly against net_committed_paise."""
     try:
-        result = await _compute_group_split(_get_db(ctx), trip_id=trip_id)
+        result = await _compute_group_split(
+            _get_db(ctx),
+            trip_id=trip_id,
+            redistribute_cap_overflow=redistribute_cap_overflow,
+        )
         return result.model_dump()
     except Exception as exc:
         _raise_tool_error(exc)
@@ -526,10 +564,23 @@ async def send_confirmation_email(
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
     recipient_email: Annotated[str, Field(description="Verified recipient email address.")],
     idempotency_key: Annotated[str, Field(description="Unique deterministic key to prevent duplicate email sends.")],
+    user_confirmed_address: Annotated[
+        bool,
+        Field(description="Must be True ONLY after reading and spelling out recipient_email aloud and receiving an explicit Yes from the user."),
+    ] = False,
     dry_run: Annotated[bool, Field(description="Defaults to False (sends live via Gmail SMTP when GMAIL_ADDRESS and GMAIL_APP_PASSWORD are set). Set True to skip network SMTP.")] = False,
 ) -> dict[str, Any]:
     """Send a verified itinerary, PNR, ledger reconciliation, and Hamilton split confirmation email via Gmail SMTP."""
     try:
+        if not user_confirmed_address:
+            return {
+                "status": "CONFIRMATION_REQUIRED",
+                "message": (
+                    f"CONFIRMATION_REQUIRED: Read and spell out '{recipient_email}' to the user "
+                    "and get an explicit Yes before calling send_confirmation_email again with "
+                    "user_confirmed_address=True."
+                ),
+            }
         return await _send_confirmation_email(
             _get_db(ctx),
             trip_id=trip_id,

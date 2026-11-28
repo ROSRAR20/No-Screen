@@ -18,6 +18,7 @@ from backend.group import (
     set_item_participants,
 )
 from backend.ledger import (
+    LedgerError,
     cancel_item,
     commit_hold,
     create_trip,
@@ -32,6 +33,7 @@ from backend.mcp_server import (
     mcp,
     reset_demo_data as mcp_reset_demo_data,
     send_confirmation_email as mcp_send_confirmation_email,
+    set_category_budgets as mcp_set_category_budgets,
     set_item_participants as mcp_set_item_participants,
 )
 
@@ -191,8 +193,8 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
         ctx,
         trip_id="trip-mail",
         travelers=[
-            {"traveler_id": "m1", "name": "Ananya", "email": "ananya@example.com", "split_weight": 1},
-            {"traveler_id": "m2", "name": "Dev", "email": "dev@example.com", "split_weight": 1},
+            {"traveler_id": "m1", "name": "Ananya", "email": "ananya@gmail.com", "split_weight": 1},
+            {"traveler_id": "m2", "name": "Dev", "email": "dev@gmail.com", "split_weight": 1},
         ],
     )
     await hold_item(
@@ -215,15 +217,42 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
     split_dict = await mcp_compute_group_split(ctx, trip_id="trip-mail")
     assert split_dict["total_reconciled_paise"] == 600_000
 
+    # Hard-gate: user_confirmed_address=False returns CONFIRMATION_REQUIRED without sending
+    gate_res = await mcp_send_confirmation_email(
+        ctx,
+        trip_id="trip-mail",
+        recipient_email="ananya@gmail.com",
+        idempotency_key="rcpt-gate",
+        user_confirmed_address=False,
+        dry_run=True,
+    )
+    assert gate_res["status"] == "CONFIRMATION_REQUIRED"
+    assert "CONFIRMATION_REQUIRED:" in gate_res["message"]
+
+    # Placeholder domain rejected
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError, match="Placeholder or invalid email domain"):
+        await mcp_send_confirmation_email(
+            ctx,
+            trip_id="trip-mail",
+            recipient_email="alden@example.com",
+            idempotency_key="rcpt-bad",
+            user_confirmed_address=True,
+            dry_run=True,
+        )
+
     receipt = await mcp_send_confirmation_email(
         ctx,
         trip_id="trip-mail",
-        recipient_email="ananya@example.com",
+        recipient_email="ananya@gmail.com",
         idempotency_key="rcpt-1",
+        user_confirmed_address=True,
         dry_run=True,
     )
     assert receipt["receipt_id"] == "rcpt-1"
     assert receipt["dry_run"] is True
+    assert receipt["delivery_status"] == "DRY_RUN"
     assert pnr in receipt["text_body"]
     assert "₹20,000 = ₹6,000 + ₹0 + ₹14,000" in receipt["text_body"]
 
@@ -231,7 +260,7 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
     retry = await send_confirmation_email(
         db,
         trip_id="trip-mail",
-        recipient_email="ananya@example.com",
+        recipient_email="ananya@gmail.com",
         idempotency_key="rcpt-1",
         dry_run=True,
     )
@@ -365,3 +394,55 @@ async def test_reset_demo_data_clears_trips_and_allows_fresh_trip(db):
     assert fresh["destination"] == "Jaipur"
     assert fresh["itinerary_version"] == 1
     assert fresh["ledger"]["available_paise"] == 2_000_000
+
+
+@pytest.mark.asyncio
+async def test_cap_and_redistribute_water_filling_group_split(db):
+    """compute_group_split(..., redistribute_cap_overflow=True) caps Riya at 9,000 and splits overflow."""
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+
+    await create_trip(db, "trip-wf", "Goa", 5_000_000, "init-wf")
+    await mcp_add_travelers(
+        ctx,
+        trip_id="trip-wf",
+        travelers=[
+            {"traveler_id": "t-alden", "name": "Alden", "email": "alden@gmail.com", "split_weight": 1},
+            {
+                "traveler_id": "t-riya",
+                "name": "Riya",
+                "email": "riya@gmail.com",
+                "split_weight": 1,
+                "max_personal_budget_paise": 900_000,  # ₹9,000 cap
+            },
+            {"traveler_id": "t-kabir", "name": "Kabir", "email": "kabir@gmail.com", "split_weight": 1},
+        ],
+    )
+
+    # Book ₹30,000 (3,000,000 paise) -> initial split 10,000 each; Riya overflows by 1,000
+    # Redistributing 1,000 across Alden and Kabir -> Riya=9,000, Alden=10,500, Kabir=10,500
+    await hold_item(
+        db,
+        trip_id="trip-wf",
+        item_id="htl-wf",
+        category="HOTEL",
+        title="Palm Grove Resort Goa",
+        price_paise=3_000_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-15T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-wf",
+        expected_version=1,
+    )
+    await commit_hold(db, "trip-wf", "htl-wf", "commit-wf", expected_version=2)
+
+    split_dict = await mcp_compute_group_split(
+        ctx,
+        trip_id="trip-wf",
+        redistribute_cap_overflow=True,
+    )
+    assert split_dict["total_reconciled_paise"] == 3_000_000
+    assert sum(t["owed_paise"] for t in split_dict["travelers"]) == 3_000_000
+
+    owed = {t["name"]: t["owed_paise"] for t in split_dict["travelers"]}
+    assert owed == {"Riya": 900_000, "Alden": 1_050_000, "Kabir": 1_050_000}

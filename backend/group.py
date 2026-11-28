@@ -10,7 +10,13 @@ import aiosqlite
 from pydantic import BaseModel, Field
 
 from backend.db import begin_immediate
-from backend.ledger import LedgerError, _fetch_trip, get_ledger_summary, hamilton_split
+from backend.ledger import (
+    LedgerError,
+    _fetch_trip,
+    format_rupees_decimal,
+    get_ledger_summary,
+    hamilton_split,
+)
 
 
 class TravelerSplit(BaseModel):
@@ -19,6 +25,7 @@ class TravelerSplit(BaseModel):
     email: str
     split_weight: int
     owed_paise: int
+    owed_rupees: str = "0.00"
     max_personal_budget_paise: int | None = None
     over_personal_cap: bool = False
     breakdown: list[dict[str, Any]] = Field(default_factory=list)
@@ -27,6 +34,7 @@ class TravelerSplit(BaseModel):
 class GroupSplitResult(BaseModel):
     trip_id: str
     total_reconciled_paise: int
+    total_reconciled_rupees: str = "0.00"
     travelers: list[TravelerSplit] = Field(default_factory=list)
 
 
@@ -185,7 +193,11 @@ async def set_item_participants(
         return [r["traveler_id"] for r in await cur.fetchall()]
 
 
-async def compute_group_split(db: aiosqlite.Connection, trip_id: str) -> GroupSplitResult:
+async def compute_group_split(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    redistribute_cap_overflow: bool = False,
+) -> GroupSplitResult:
     """Compute exact per-traveler Hamilton splits matching net_committed_paise."""
     await _fetch_trip(db, trip_id)
     summary = await get_ledger_summary(db, trip_id)
@@ -282,6 +294,68 @@ async def compute_group_split(db: aiosqlite.Connection, trip_id: str) -> GroupSp
         f"Group split {total_reconciled} != net_committed_paise {net_committed_paise}"
     )
 
+    if redistribute_cap_overflow:
+        if all(t["max_personal_budget_paise"] is not None for t in travelers):
+            total_caps = sum(int(t["max_personal_budget_paise"]) for t in travelers)
+            if total_reconciled > total_caps:
+                raise LedgerError(
+                    f"Total committed {format_rupees_decimal(total_reconciled)} rupees exceeds "
+                    f"sum of all travelers' personal caps ({format_rupees_decimal(total_caps)} rupees)."
+                )
+
+        locked: set[str] = set()
+        while True:
+            over_cap = [
+                t
+                for t in travelers
+                if t["traveler_id"] not in locked
+                and t["max_personal_budget_paise"] is not None
+                and owed_map[t["traveler_id"]] > int(t["max_personal_budget_paise"])
+            ]
+            if not over_cap:
+                break
+
+            excess_paise = 0
+            for t in over_cap:
+                tid = t["traveler_id"]
+                cap_val = int(t["max_personal_budget_paise"])
+                delta = owed_map[tid] - cap_val
+                excess_paise += delta
+                owed_map[tid] = cap_val
+                locked.add(tid)
+                breakdowns[tid].append(
+                    {
+                        "item_id": None,
+                        "title": "Personal cap overflow redistributed",
+                        "charge_type": "CAP_REDISTRIBUTION",
+                        "share_paise": -delta,
+                    }
+                )
+
+            unlocked = [t for t in travelers if t["traveler_id"] not in locked]
+            if not unlocked:
+                raise LedgerError(
+                    "All travelers hit their personal budget caps; cannot redistribute excess."
+                )
+
+            redist_weights = {t["traveler_id"]: int(t["split_weight"]) for t in unlocked}
+            extra_shares = hamilton_split(excess_paise, redist_weights)
+            for tid, add_amt in extra_shares.items():
+                owed_map[tid] += add_amt
+                breakdowns[tid].append(
+                    {
+                        "item_id": None,
+                        "title": "Absorbed cap overflow",
+                        "charge_type": "CAP_REDISTRIBUTION",
+                        "share_paise": add_amt,
+                    }
+                )
+
+        total_reconciled = sum(owed_map.values())
+        assert total_reconciled == net_committed_paise, (
+            f"Redistributed split {total_reconciled} != net_committed_paise {net_committed_paise}"
+        )
+
     split_list = [
         TravelerSplit(
             traveler_id=t["traveler_id"],
@@ -289,6 +363,7 @@ async def compute_group_split(db: aiosqlite.Connection, trip_id: str) -> GroupSp
             email=t["email"],
             split_weight=int(t["split_weight"]),
             owed_paise=owed_map[t["traveler_id"]],
+            owed_rupees=format_rupees_decimal(owed_map[t["traveler_id"]]),
             max_personal_budget_paise=t["max_personal_budget_paise"],
             over_personal_cap=(
                 t["max_personal_budget_paise"] is not None
@@ -302,6 +377,7 @@ async def compute_group_split(db: aiosqlite.Connection, trip_id: str) -> GroupSp
     return GroupSplitResult(
         trip_id=trip_id,
         total_reconciled_paise=total_reconciled,
+        total_reconciled_rupees=format_rupees_decimal(total_reconciled),
         travelers=split_list,
     )
 

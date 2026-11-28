@@ -92,3 +92,10 @@ CREATE TABLE IF NOT EXISTS email_receipts (
     provider_message_id TEXT,
     sent_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS category_budgets (
+    trip_id TEXT NOT NULL REFERENCES trips(trip_id),
+    category TEXT NOT NULL CHECK (category IN ('FLIGHT', 'TRAIN', 'BUS', 'HOTEL', 'ACTIVITY', 'TRANSFER')),
+    max_budget_paise INTEGER NOT NULL CHECK (max_budget_paise >= 0),
+    PRIMARY KEY (trip_id, category)
+);

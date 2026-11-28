@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 import aiosqlite
 
+from backend.catalog import normalize_category
 from backend.db import begin_immediate
+
+VALID_BUDGET_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
+
+
+def format_rupees_decimal(paise: int) -> str:
+    """Format integer paise as a human-readable rupee string (e.g. '35,888.00')."""
+    sign = "-" if paise < 0 else ""
+    abs_p = abs(int(paise))
+    return f"{sign}{abs_p / 100:,.2f}"
 
 
 class LedgerError(Exception):
@@ -67,7 +78,9 @@ async def _fetch_item(db: aiosqlite.Connection, trip_id: str, item_id: str) -> d
         row = await cursor.fetchone()
     if row is None:
         raise LedgerError(f"Item {item_id} not found for trip {trip_id}")
-    return dict(row)
+    data = dict(row)
+    data["price_rupees"] = format_rupees_decimal(int(data["price_paise"]))
+    return data
 
 
 async def _check_idempotency(
@@ -139,10 +152,70 @@ async def get_ledger_summary(db: aiosqlite.Connection, trip_id: str) -> dict[str
     return {
         "trip_id": trip_id,
         "budget_paise": budget_paise,
+        "budget_rupees": format_rupees_decimal(budget_paise),
         "active_holds_paise": active_holds_paise,
+        "active_holds_rupees": format_rupees_decimal(active_holds_paise),
         "net_committed_paise": net_committed_paise,
+        "net_committed_rupees": format_rupees_decimal(net_committed_paise),
         "total_fees_paise": total_fees_paise,
+        "total_fees_rupees": format_rupees_decimal(total_fees_paise),
         "available_paise": available_paise,
+        "available_rupees": format_rupees_decimal(available_paise),
+    }
+
+
+async def get_category_budgets(db: aiosqlite.Connection, trip_id: str) -> dict[str, int]:
+    """Return optional per-category max budget caps in integer paise."""
+    await _fetch_trip(db, trip_id)
+    async with db.execute(
+        "SELECT category, max_budget_paise FROM category_budgets WHERE trip_id = ?",
+        (trip_id,),
+    ) as cur:
+        rows = await cur.fetchall()
+    return {r["category"]: int(r["max_budget_paise"]) for r in rows}
+
+
+async def set_category_budgets(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    category_budgets_rupees: dict[str, float | int],
+) -> dict[str, Any]:
+    """Persist per-category budget caps (given in rupees) for a trip."""
+    await _fetch_trip(db, trip_id)
+    if not category_budgets_rupees:
+        raise LedgerError("category_budgets_rupees must not be empty")
+
+    normalized_paise: dict[str, int] = {}
+    for raw_cat, raw_rupees in category_budgets_rupees.items():
+        cat = normalize_category(str(raw_cat))
+        if cat not in VALID_BUDGET_CATEGORIES:
+            raise LedgerError(
+                f"Invalid category {raw_cat!r}. Expected one of {', '.join(VALID_BUDGET_CATEGORIES)}."
+            )
+        paise_val = int((Decimal(str(raw_rupees)) * 100).to_integral_value())
+        if paise_val < 0:
+            raise LedgerError(f"Budget for {cat} must be non-negative")
+        normalized_paise[cat] = paise_val
+
+    async with begin_immediate(db):
+        for cat, max_paise in normalized_paise.items():
+            await db.execute(
+                """
+                INSERT INTO category_budgets (trip_id, category, max_budget_paise)
+                VALUES (?, ?, ?)
+                ON CONFLICT(trip_id, category) DO UPDATE SET
+                    max_budget_paise = excluded.max_budget_paise
+                """,
+                (trip_id, cat, max_paise),
+            )
+
+    persisted = await get_category_budgets(db, trip_id)
+    return {
+        "trip_id": trip_id,
+        "category_budgets_paise": persisted,
+        "category_budgets_rupees": {
+            cat: format_rupees_decimal(val) for cat, val in persisted.items()
+        },
     }
 
 

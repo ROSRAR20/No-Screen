@@ -40,6 +40,7 @@ async def reset_demo_data(db: aiosqlite.Connection) -> dict[str, Any]:
     await db.executescript(
         """
         PRAGMA foreign_keys=OFF;
+        DROP TABLE IF EXISTS category_budgets;
         DROP TABLE IF EXISTS email_receipts;
         DROP TABLE IF EXISTS item_participants;
         DROP TABLE IF EXISTS travelers;

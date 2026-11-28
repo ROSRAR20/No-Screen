@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from backend.catalog import get_catalog_options, normalize_category
 from backend.db import begin_immediate
-from backend.ledger import get_ledger_summary
+from backend.ledger import format_rupees_decimal, get_category_budgets, get_ledger_summary
 
 logger = logging.getLogger("hipb.decision")
 
@@ -41,6 +41,7 @@ class RankedOption(BaseModel):
     option_id: str
     title: str
     total_price_paise: int
+    total_price_rupees: str
     cancel_fee_bps: int
     tradeoff_vs_cheapest: str
     spoken_summary: str
@@ -339,26 +340,41 @@ async def search_top_three_options(
     )
     summary = await get_ledger_summary(db, trip_id)
     available_paise = int(summary["available_paise"])
+    category_budgets = await get_category_budgets(db, trip_id)
+    category_cap_paise = category_budgets.get(cat)
+    effective_cap_paise = (
+        min(available_paise, category_cap_paise)
+        if category_cap_paise is not None
+        else available_paise
+    )
 
     raw_options = get_catalog_options(cat, destination, origin=origin)
     screened_count = len(raw_options)
     dropped_summary: list[str] = []
 
-    # Step A: Budget ceiling
+    # Step A: Budget ceiling (overall available + optional category cap)
     within_budget: list[dict[str, Any]] = []
     budget_dropped_prices: list[int] = []
+    category_cap_dropped = 0
     for raw in raw_options:
         opt = dict(raw)
         total_price = _compute_total_price_paise(opt, cat, nights, travelers_count)
         opt["_total_price_paise"] = total_price
-        if total_price <= available_paise:
+        if total_price <= effective_cap_paise:
             within_budget.append(opt)
         else:
             budget_dropped_prices.append(total_price)
+            if category_cap_paise is not None and total_price > category_cap_paise and total_price <= available_paise:
+                category_cap_dropped += 1
 
-    if budget_dropped_prices:
+    overall_dropped = len(budget_dropped_prices) - category_cap_dropped
+    if overall_dropped > 0:
         dropped_summary.append(
-            f"{len(budget_dropped_prices)} options dropped: exceeded remaining budget of {_format_rupees(available_paise)}"
+            f"{overall_dropped} options dropped: exceeded remaining budget of {_format_rupees(available_paise)}"
+        )
+    if category_cap_dropped > 0 and category_cap_paise is not None:
+        dropped_summary.append(
+            f"{category_cap_dropped} options dropped: exceeded {cat} category budget cap of {_format_rupees(category_cap_paise)}"
         )
 
     # Step B: Persistent Rejection Notes
@@ -486,6 +502,7 @@ async def search_top_three_options(
             option_id=opt["option_id"],
             title=opt["title"],
             total_price_paise=opt["_total_price_paise"],
+            total_price_rupees=format_rupees_decimal(opt["_total_price_paise"]),
             cancel_fee_bps=opt["cancel_fee_bps"],
             tradeoff_vs_cheapest=_build_tradeoff(opt, cheapest_opt, cat),
             spoken_summary=_build_spoken_summary(opt, arch, cat, option_num=idx),
