@@ -79,6 +79,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
 mcp = MCPServer(
     name="hear-it-pick-it-book-it",
     lifespan=app_lifespan,
+    transport_security=transport_security,
 )
 
 
