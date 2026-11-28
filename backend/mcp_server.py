@@ -51,6 +51,11 @@ from backend.ledger import (
     hold_item as _hold_item,
     set_category_budgets as _set_category_budgets,
 )
+from mcp.server.transport_security import TransportSecuritySettings
+
+transport_security = TransportSecuritySettings(
+    enable_dns_rebinding_protection=False,
+)
 
 VALID_ITEM_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
 load_dotenv()
