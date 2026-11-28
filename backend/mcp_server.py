@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import Annotated, Any, AsyncIterator
 
 import aiosqlite
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
-from backend.db import init_db
+from backend.catalog import normalize_category
+from backend.db import init_db, reset_demo_data as _reset_demo_data
 from backend.decision import (
     NoFeasibleOptionsError,
     record_rejection_note as _record_rejection_note,
@@ -42,6 +46,8 @@ from backend.ledger import (
     hold_item as _hold_item,
 )
 
+VALID_ITEM_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
+
 
 @dataclass
 class AppContext:
@@ -70,21 +76,36 @@ def _get_db(ctx: Context) -> aiosqlite.Connection:
 
 def _raise_tool_error(exc: Exception) -> None:
     if isinstance(exc, BudgetExceededError):
-        extra = f" (shortfall_paise={exc.shortfall_paise})" if exc.shortfall_paise is not None else ""
-        raise ToolError(f"Budget exceeded: {exc}{extra}") from exc
+        extra = f" Shortfall: {exc.shortfall_paise} paise." if exc.shortfall_paise is not None else ""
+        raise ToolError(f"Budget exceeded: {exc}.{extra}") from exc
     if isinstance(exc, StaleVersionError):
-        raise ToolError(f"Stale itinerary version: {exc}. Fetch latest itinerary and retry.") from exc
+        raise ToolError(
+            f"Stale itinerary version: {exc}. Call get_itinerary_and_ledger to get the latest itinerary_version and retry."
+        ) from exc
     if isinstance(exc, HoldExpiredError):
-        raise ToolError(f"Hold expired: {exc}. Search and place a new hold.") from exc
+        raise ToolError(
+            f"Hold expired: {exc}. Call search_top_three_options and hold_option to place a new hold."
+        ) from exc
     if isinstance(exc, NoFeasibleOptionsError):
-        reasons = "; ".join(exc.dropped_reasons)
-        shortfall = f" shortfall_paise={exc.shortfall_paise}." if exc.shortfall_paise is not None else ""
-        raise ToolError(f"No feasible options: {exc}. Reasons: {reasons}.{shortfall}") from exc
+        reasons = "; ".join(exc.dropped_reasons) if exc.dropped_reasons else "constraints matched zero options"
+        shortfall = (
+            f" Budget shortfall: {exc.shortfall_paise} paise."
+            if exc.shortfall_paise is not None
+            else ""
+        )
+        raise ToolError(
+            f"No feasible options found (screened {exc.screened_count}): {exc}. "
+            f"Reasons: {reasons}.{shortfall}"
+        ) from exc
     if isinstance(exc, IdempotencyConflictError):
-        raise ToolError(f"Idempotency conflict: {exc}") from exc
+        raise ToolError(f"Idempotency conflict: {exc}. Use a fresh idempotency_key for a new operation.") from exc
     if isinstance(exc, LedgerError):
-        raise ToolError(f"Ledger error: {exc}") from exc
-    raise ToolError(str(exc)) from exc
+        raise ToolError(f"Booking/ledger error: {exc}") from exc
+    if isinstance(exc, ValueError):
+        raise ToolError(f"Invalid input: {exc}") from exc
+    if isinstance(exc, sqlite3.IntegrityError):
+        raise ToolError(f"Database constraint error: {exc}") from exc
+    raise ToolError(f"Unexpected error: {exc}") from exc
 
 
 @mcp.tool(
@@ -97,12 +118,15 @@ def _raise_tool_error(exc: Exception) -> None:
 )
 async def create_trip(
     ctx: Context,
-    trip_id: str,
-    destination: str,
-    budget_paise: int,
-    idempotency_key: str,
+    trip_id: Annotated[str, Field(description="Unique identifier for the trip (e.g. 'trip-goa-01').")],
+    destination: Annotated[str, Field(description="Destination city or code (e.g. 'Goa', 'Jaipur', 'Kochi', 'Coorg').")],
+    budget_paise: Annotated[int, Field(description="Total trip budget in integer paise (1 INR = 100 paise, e.g. 3500000 for 35,000 INR).")],
+    idempotency_key: Annotated[str, Field(description="Unique deterministic key to prevent duplicate trip creation on retries.")],
 ) -> dict[str, Any]:
-    """Create a new trip with an integer-paise budget and initial ledger entry."""
+    """Create a new trip with an exact integer-paise budget and record its initial BUDGET_INIT ledger entry.
+
+    Returns the persisted trip record, itinerary_version (starting at 1), and initial ledger summary.
+    """
     try:
         return await _create_trip(_get_db(ctx), trip_id, destination, budget_paise, idempotency_key)
     except Exception as exc:
@@ -117,17 +141,20 @@ async def create_trip(
 )
 async def search_top_three_options(
     ctx: Context,
-    trip_id: str,
-    category: str,
-    destination: str,
-    start_iso: str,
-    end_iso: str,
-    origin: str | None = None,
-    nights: int = 1,
-    travelers_count: int = 1,
-    prefer_nonstop: bool = False,
+    trip_id: Annotated[str, Field(description="Existing trip_id created via create_trip.")],
+    category: Annotated[str, Field(description="Category to search: FLIGHT, TRAIN, BUS, HOTEL, ACTIVITY, or TRANSFER.")],
+    destination: Annotated[str, Field(description="Destination city or code (e.g. 'Goa', 'Panaji', 'Jaipur').")],
+    start_iso: Annotated[str, Field(description="ISO-8601 start date/time (e.g. '2026-12-10T00:00:00+05:30').")],
+    end_iso: Annotated[str, Field(description="ISO-8601 end date/time (e.g. '2026-12-12T23:59:00+05:30').")],
+    origin: Annotated[str | None, Field(description="Origin city or airport code for FLIGHT/TRAIN/BUS (e.g. 'Bengaluru' or 'BLR').")] = None,
+    nights: Annotated[int, Field(description="Number of nights for HOTEL searches (defaults to 1).")] = 1,
+    travelers_count: Annotated[int, Field(description="Number of travelers for FLIGHT/TRAIN/BUS/ACTIVITY pricing (defaults to 1).")] = 1,
+    prefer_nonstop: Annotated[bool, Field(description="Whether to boost nonstop options in Balanced ranking.")] = False,
 ) -> dict[str, Any]:
-    """Search and rank up to 3 distinct Rule-of-Three travel options."""
+    """Search the catalog and return at most 3 ranked Rule-of-Three options (best_value, balanced, convenience).
+
+    Automatically filters out options exceeding available_paise, honors saved rejection_notes, and prevents overlapping activities.
+    """
     try:
         result = await _search_top_three_options(
             _get_db(ctx),
@@ -156,15 +183,18 @@ async def search_top_three_options(
 )
 async def record_rejection_note(
     ctx: Context,
-    trip_id: str,
-    category: str,
-    constraint_type: str,
-    field: str,
-    operator: str,
-    value: Any,
-    raw_quote: str,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    category: Annotated[str, Field(description="Target category (FLIGHT, TRAIN, BUS, HOTEL, ACTIVITY, TRANSFER, or ALL).")],
+    constraint_type: Annotated[str, Field(description="'hard_filter' (excludes non-matching items) or 'soft_penalty' (lowers rank only).")],
+    field: Annotated[str, Field(description="Item field to check (e.g. 'departure_hour', 'property_type', 'locality', 'amenities', 'rating').")],
+    operator: Annotated[str, Field(description="Comparison operator: gt, gte, lt, lte, eq, neq, not_in, or contains.")],
+    value: Annotated[Any, Field(description="Target value that acceptable items must satisfy (e.g. 8.0 for departure_hour >= 8.0, or 'Panaji' for locality == 'Panaji').")],
+    raw_quote: Annotated[str, Field(description="Human-readable summary of the constraint (e.g. 'no flights before 8 AM').")],
 ) -> dict[str, Any]:
-    """Persist a spoken preference or rejection constraint for future searches."""
+    """Persist a user preference or rejection constraint so future searches honor it automatically.
+
+    Call this immediately when the user rejects an option or states a time, locality, or property constraint, then re-call search_top_three_options.
+    """
     try:
         return await _record_rejection_note(
             _get_db(ctx),
@@ -190,25 +220,33 @@ async def record_rejection_note(
 )
 async def hold_option(
     ctx: Context,
-    trip_id: str,
-    item_id: str,
-    category: str,
-    title: str,
-    price_paise: int,
-    cancel_fee_bps: int,
-    start_iso: str,
-    end_iso: str,
-    ttl_seconds: int,
-    idempotency_key: str,
-    expected_version: int,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    item_id: Annotated[str, Field(description="Unique item_id to assign to this booking (also returned as hold_id).")],
+    category: Annotated[str, Field(description="Item category: FLIGHT, TRAIN, BUS, HOTEL, ACTIVITY, or TRANSFER.")],
+    title: Annotated[str, Field(description="Display title of the selected option from search_top_three_options.")],
+    price_paise: Annotated[int, Field(description="Exact total_price_paise from search_top_three_options (integer paise).")],
+    cancel_fee_bps: Annotated[int, Field(description="Cancellation fee in basis points (e.g. 1000 = 10%).")],
+    start_iso: Annotated[str, Field(description="ISO-8601 start date/time for the booked item.")],
+    end_iso: Annotated[str, Field(description="ISO-8601 end date/time for the booked item.")],
+    ttl_seconds: Annotated[int, Field(description="Hold expiration window in seconds (e.g. 300 for 5 minutes).")],
+    idempotency_key: Annotated[str, Field(description="Unique deterministic key for this hold request.")],
+    expected_version: Annotated[int, Field(description="Current trip itinerary_version for optimistic concurrency control.")],
 ) -> dict[str, Any]:
-    """Place a temporary hold on an itinerary option against available budget."""
+    """Place a temporary budget hold on an option (Step 1 of two-step booking).
+
+    Creates a temporary hold; call commit_hold next with the returned hold_id (item_id), updated expected_version, and a unique idempotency_key to finalize booking and get a PNR.
+    """
     try:
-        return await _hold_item(
+        cat = normalize_category(category)
+        if cat not in VALID_ITEM_CATEGORIES:
+            raise LedgerError(
+                f"Invalid category {category!r}. Must be one of {', '.join(VALID_ITEM_CATEGORIES)}."
+            )
+        res = await _hold_item(
             _get_db(ctx),
             trip_id=trip_id,
             item_id=item_id,
-            category=category,
+            category=cat,
             title=title,
             price_paise=price_paise,
             cancel_fee_bps=cancel_fee_bps,
@@ -218,6 +256,8 @@ async def hold_option(
             idempotency_key=idempotency_key,
             expected_version=expected_version,
         )
+        res["hold_id"] = res["item"]["item_id"]
+        return res
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -232,12 +272,15 @@ async def hold_option(
 )
 async def commit_hold(
     ctx: Context,
-    trip_id: str,
-    item_id: str,
-    idempotency_key: str,
-    expected_version: int,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    item_id: Annotated[str, Field(description="The item_id / hold_id returned by hold_option.")],
+    idempotency_key: Annotated[str, Field(description="Unique deterministic key so repeated confirmations never double-book.")],
+    expected_version: Annotated[int, Field(description="Latest trip itinerary_version returned by hold_option.")],
 ) -> dict[str, Any]:
-    """Confirm a HELD itinerary item and mint a deterministic PNR."""
+    """Finalize a HELD item into a CONFIRMED booking (Step 2 of two-step booking) and mint a unique PNR.
+
+    Releases the hold, debits the ledger, increments itinerary_version, and returns the verified item (with PNR) and updated ledger summary.
+    """
     try:
         return await _commit_hold(
             _get_db(ctx),
@@ -258,15 +301,18 @@ async def commit_hold(
 )
 async def preview_itinerary_change(
     ctx: Context,
-    trip_id: str,
-    item_id: str,
-    new_option_id: str | None = None,
-    new_start_iso: str | None = None,
-    new_end_iso: str | None = None,
-    new_price_paise: int | None = None,
-    change_fee_bps: int | None = None,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    item_id: Annotated[str, Field(description="Confirmed or modified item_id to simulate changing.")],
+    new_option_id: Annotated[str | None, Field(description="Optional replacement option_id from catalog.")] = None,
+    new_start_iso: Annotated[str | None, Field(description="Optional new ISO-8601 start date/time.")] = None,
+    new_end_iso: Annotated[str | None, Field(description="Optional new ISO-8601 end date/time.")] = None,
+    new_price_paise: Annotated[int | None, Field(description="Optional new total price in integer paise.")] = None,
+    change_fee_bps: Annotated[int | None, Field(description="Optional override fee in basis points; defaults to item's cancel_fee_bps.")] = None,
 ) -> dict[str, Any]:
-    """Simulate an itinerary modification and return cost delta, fee, and dependency warnings."""
+    """Read-only simulation of modifying a booked item (Step 1 of two-step change flow).
+
+    Computes exact fare delta, modification fee, projected budget, and linked dependency warnings (such as orphaned activities or transfer pickup shifts), returning a preview_hash for apply_itinerary_change.
+    """
     try:
         result = await _preview_itinerary_change(
             _get_db(ctx),
@@ -293,18 +339,21 @@ async def preview_itinerary_change(
 )
 async def apply_itinerary_change(
     ctx: Context,
-    trip_id: str,
-    item_id: str,
-    preview_hash: str,
-    idempotency_key: str,
-    expected_version: int,
-    new_start_iso: str | None = None,
-    new_end_iso: str | None = None,
-    new_price_paise: int | None = None,
-    new_title: str | None = None,
-    change_fee_bps: int | None = None,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    item_id: Annotated[str, Field(description="Confirmed or modified item_id being updated.")],
+    preview_hash: Annotated[str, Field(description="Exact preview_hash returned by preview_itinerary_change.")],
+    idempotency_key: Annotated[str, Field(description="Unique deterministic key for this modification.")],
+    expected_version: Annotated[int, Field(description="expected_version returned by preview_itinerary_change.")],
+    new_start_iso: Annotated[str | None, Field(description="Must match the new_start_iso passed to preview_itinerary_change.")] = None,
+    new_end_iso: Annotated[str | None, Field(description="Must match the new_end_iso passed to preview_itinerary_change.")] = None,
+    new_price_paise: Annotated[int | None, Field(description="Must match the new_price_paise passed to preview_itinerary_change.")] = None,
+    new_title: Annotated[str | None, Field(description="Optional updated display title.")] = None,
+    change_fee_bps: Annotated[int | None, Field(description="Must match change_fee_bps passed to preview_itinerary_change.")] = None,
 ) -> dict[str, Any]:
-    """Apply a previously previewed itinerary change atomically."""
+    """Atomically apply a previewed itinerary modification (Step 2 of two-step change flow).
+
+    Verifies preview_hash and expected_version, posts immutable MODIFY_DEBIT/MODIFY_REFUND and CANCEL_FEE ledger entries, and returns the updated item and ledger summary.
+    """
     try:
         return await _apply_itinerary_change(
             _get_db(ctx),
@@ -333,12 +382,15 @@ async def apply_itinerary_change(
 )
 async def cancel_itinerary_item(
     ctx: Context,
-    trip_id: str,
-    item_id: str,
-    idempotency_key: str,
-    expected_version: int,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    item_id: Annotated[str, Field(description="Confirmed or modified item_id to cancel.")],
+    idempotency_key: Annotated[str, Field(description="Unique deterministic key for this cancellation.")],
+    expected_version: Annotated[int, Field(description="Latest trip itinerary_version.")],
 ) -> dict[str, Any]:
-    """Cancel a confirmed or modified itinerary item and post refund/fee entries."""
+    """Cancel a confirmed or modified item, posting paired CANCEL_REFUND and CANCEL_FEE ledger entries.
+
+    Returns the cancelled item and updated ledger summary showing net_committed_paise, total_fees_paise, and available_paise.
+    """
     try:
         return await _cancel_item(
             _get_db(ctx),
@@ -359,9 +411,9 @@ async def cancel_itinerary_item(
 )
 async def get_itinerary_and_ledger(
     ctx: Context,
-    trip_id: str,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
 ) -> dict[str, Any]:
-    """Read back full itinerary items, ledger summary, rejection notes, and version."""
+    """Read back the authoritative itinerary items, computed ledger summary, active rejection notes, and itinerary_version."""
     try:
         return await _get_itinerary_and_ledger(_get_db(ctx), trip_id=trip_id)
     except Exception as exc:
@@ -378,10 +430,13 @@ async def get_itinerary_and_ledger(
 )
 async def add_travelers(
     ctx: Context,
-    trip_id: str,
-    travelers: list[dict[str, Any]],
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    travelers: Annotated[
+        list[dict[str, Any]],
+        Field(description="List of traveler dicts with traveler_id, name, email, optional split_weight (default 1), max_personal_budget_paise, and preferences."),
+    ],
 ) -> list[dict[str, Any]]:
-    """Add or update travelers and their split weights/personal caps for a trip."""
+    """Add or update travelers and their split weights, personal budget caps, or preferences for a trip."""
     try:
         return await _add_travelers(_get_db(ctx), trip_id=trip_id, travelers=travelers)
     except Exception as exc:
@@ -398,11 +453,14 @@ async def add_travelers(
 )
 async def set_item_participants(
     ctx: Context,
-    item_id: str,
-    traveler_ids: list[str] | None = None,
-    exclude_traveler_names: list[str] | None = None,
+    item_id: Annotated[str, Field(description="Existing item_id (activity, hotel, etc.) to update participants for.")],
+    traveler_ids: Annotated[list[str] | None, Field(description="Explicit list of participating traveler_ids.")] = None,
+    exclude_traveler_names: Annotated[list[str] | None, Field(description="Names of travelers opting out (matched case-insensitively/fuzzily against trip travelers).")] = None,
 ) -> dict[str, Any]:
-    """Set who participates in an item using traveler_ids or exclude_traveler_names."""
+    """Set who participates in an item so opted-out travelers are excluded from its split.
+
+    Pass either traveler_ids or exclude_traveler_names; returns participant_ids, included_travelers, and excluded_travelers.
+    """
     try:
         db = _get_db(ctx)
         included_ids = await _set_item_participants(
@@ -445,9 +503,9 @@ async def set_item_participants(
 )
 async def compute_group_split(
     ctx: Context,
-    trip_id: str,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
 ) -> dict[str, Any]:
-    """Compute per-traveler Hamilton splits reconciled against net_committed_paise."""
+    """Compute per-traveler integer-paise Hamilton splits reconciled exactly against net_committed_paise."""
     try:
         result = await _compute_group_split(_get_db(ctx), trip_id=trip_id)
         return result.model_dump()
@@ -465,12 +523,12 @@ async def compute_group_split(
 )
 async def send_confirmation_email(
     ctx: Context,
-    trip_id: str,
-    recipient_email: str,
-    idempotency_key: str,
-    dry_run: bool = False,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    recipient_email: Annotated[str, Field(description="Verified recipient email address.")],
+    idempotency_key: Annotated[str, Field(description="Unique deterministic key to prevent duplicate email sends.")],
+    dry_run: Annotated[bool, Field(description="Defaults to False (sends live via Gmail SMTP when GMAIL_ADDRESS and GMAIL_APP_PASSWORD are set). Set True to skip network SMTP.")] = False,
 ) -> dict[str, Any]:
-    """Send (or dry-run) a verified itinerary and Hamilton split confirmation email."""
+    """Send a verified itinerary, PNR, ledger reconciliation, and Hamilton split confirmation email via Gmail SMTP."""
     try:
         return await _send_confirmation_email(
             _get_db(ctx),
@@ -483,12 +541,28 @@ async def send_confirmation_email(
         _raise_tool_error(exc)
 
 
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def reset_demo_data(
+    ctx: Context,
+) -> dict[str, Any]:
+    """Wipe all demo trips, bookings, ledger entries, rejection notes, travelers, and receipts, and re-initialize the SQLite schema."""
+    try:
+        return await _reset_demo_data(_get_db(ctx))
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
 if __name__ == "__main__":
-    import logging
-    import os
+    logging.basicConfig(level=logging.INFO)
+    port = int(os.getenv("PORT", os.getenv("MCP_PORT", "8765")))
     import uvicorn
 
-    logging.basicConfig(level=logging.INFO)
-    port = int(os.getenv("MCP_PORT", "8765"))
     app = mcp.streamable_http_app(streamable_http_path="/mcp")
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=port)

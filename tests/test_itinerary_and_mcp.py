@@ -267,6 +267,7 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         "set_item_participants",
         "compute_group_split",
         "send_confirmation_email",
+        "reset_demo_data",
     }
     assert set(by_name.keys()) == expected_tools
 

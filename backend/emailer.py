@@ -180,7 +180,10 @@ async def send_confirmation_email(
         msg.attach(MIMEText(text_body, "plain", "utf-8"))
         msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
             server.login(gmail_addr, gmail_pass)
             server.sendmail(gmail_addr, [recipient_email], msg.as_string())
         provider_message_id = msg_id

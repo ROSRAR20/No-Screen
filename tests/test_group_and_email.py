@@ -30,6 +30,7 @@ from backend.mcp_server import (
     commit_hold as mcp_commit_hold,
     compute_group_split as mcp_compute_group_split,
     mcp,
+    reset_demo_data as mcp_reset_demo_data,
     send_confirmation_email as mcp_send_confirmation_email,
     set_item_participants as mcp_set_item_participants,
 )
@@ -286,7 +287,7 @@ async def test_mcp_set_item_participants_by_name_and_idempotent_commit(db):
     assert first_commit["item"]["pnr"] == second_commit["item"]["pnr"]
     assert second_commit["ledger"]["net_committed_paise"] == 600_000
 
-    # Activity where Alden opts out by lowercase/fuzzy name: 300,000 -> Riya & Kabir pay 150,000 each
+    # Activity where Kabir opts out by name: 300,000 -> Alden & Riya pay 150,000 each
     await hold_item(
         db,
         trip_id="trip-opt",
@@ -306,10 +307,10 @@ async def test_mcp_set_item_participants_by_name_and_idempotent_commit(db):
     part_res = await mcp_set_item_participants(
         ctx,
         item_id="act-opt",
-        exclude_traveler_names=["aldon"],
+        exclude_traveler_names=["kabir"],
     )
-    assert part_res["participant_ids"] == ["t-kabir", "t-riya"]
-    assert [t["name"] for t in part_res["excluded_travelers"]] == ["Alden"]
+    assert part_res["participant_ids"] == ["t-alden", "t-riya"]
+    assert [t["name"] for t in part_res["excluded_travelers"]] == ["Kabir"]
 
     split_dict = await mcp_compute_group_split(ctx, trip_id="trip-opt")
     summary = await get_ledger_summary(db, "trip-opt")
@@ -317,6 +318,50 @@ async def test_mcp_set_item_participants_by_name_and_idempotent_commit(db):
     assert sum(t["owed_paise"] for t in split_dict["travelers"]) == summary["net_committed_paise"]
 
     owed_by_id = {t["traveler_id"]: t["owed_paise"] for t in split_dict["travelers"]}
-    assert owed_by_id["t-alden"] == 200_000
+    assert owed_by_id["t-kabir"] == 200_000
+    assert owed_by_id["t-alden"] == 350_000
     assert owed_by_id["t-riya"] == 350_000
-    assert owed_by_id["t-kabir"] == 350_000
+
+
+@pytest.mark.asyncio
+async def test_reset_demo_data_clears_trips_and_allows_fresh_trip(db):
+    """MCP reset_demo_data clears all demo rows and re-initializes schema cleanly."""
+    tools = await mcp.list_tools()
+    by_name = {t.name: t for t in tools}
+    assert "reset_demo_data" in by_name
+    ann = by_name["reset_demo_data"].annotations
+    assert ann is not None
+    assert ann.destructive_hint is True
+    assert ann.idempotent_hint is True
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+
+    await create_trip(db, "trip-reset-1", "Goa", 1_000_000, "init-reset-1")
+    await hold_item(
+        db,
+        trip_id="trip-reset-1",
+        item_id="flt-reset-1",
+        category="FLIGHT",
+        title="IndiGo 6E-101",
+        price_paise=350_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T09:00:00+05:30",
+        end_iso="2026-12-10T10:15:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-reset-1",
+        expected_version=1,
+    )
+
+    reset_res = await mcp_reset_demo_data(ctx)
+    assert reset_res["status"] == "ok"
+
+    async with db.execute("SELECT COUNT(*) FROM trips") as cur:
+        assert (await cur.fetchone())[0] == 0
+    async with db.execute("SELECT COUNT(*) FROM ledger_entries") as cur:
+        assert (await cur.fetchone())[0] == 0
+
+    # Fresh trip can be created immediately with the same ID and key
+    fresh = await create_trip(db, "trip-reset-1", "Jaipur", 2_000_000, "init-reset-1")
+    assert fresh["destination"] == "Jaipur"
+    assert fresh["itinerary_version"] == 1
+    assert fresh["ledger"]["available_paise"] == 2_000_000

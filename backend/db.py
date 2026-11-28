@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import aiosqlite
 
@@ -33,6 +33,28 @@ async def init_db(db_path: str | Path) -> aiosqlite.Connection:
     db = await get_connection(db_path)
     await init_schema(db)
     return db
+
+
+async def reset_demo_data(db: aiosqlite.Connection) -> dict[str, Any]:
+    """Wipe all demo trip data from SQLite and re-initialize the schema cleanly."""
+    await db.executescript(
+        """
+        PRAGMA foreign_keys=OFF;
+        DROP TABLE IF EXISTS email_receipts;
+        DROP TABLE IF EXISTS item_participants;
+        DROP TABLE IF EXISTS travelers;
+        DROP TABLE IF EXISTS rejection_notes;
+        DROP TABLE IF EXISTS ledger_entries;
+        DROP TABLE IF EXISTS itinerary_items;
+        DROP TABLE IF EXISTS trips;
+        PRAGMA foreign_keys=ON;
+        """
+    )
+    await init_schema(db)
+    return {
+        "status": "ok",
+        "message": "All demo trip data cleared and database schema re-initialized.",
+    }
 
 
 @asynccontextmanager
