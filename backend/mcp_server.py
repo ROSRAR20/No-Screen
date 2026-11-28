@@ -79,7 +79,6 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
 mcp = MCPServer(
     name="hear-it-pick-it-book-it",
     lifespan=app_lifespan,
-    transport_security=transport_security,
 )
 
 
@@ -640,5 +639,8 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", os.getenv("MCP_PORT", "8765")))
     import uvicorn
 
-    app = mcp.streamable_http_app(streamable_http_path="/mcp")
+    app = mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        transport_security=transport_security,
+    )
     uvicorn.run(app, host="0.0.0.0", port=port)
