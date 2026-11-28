@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import html
+import json
+import logging
 import os
 import smtplib
 import uuid
@@ -17,7 +21,10 @@ import aiosqlite
 from backend.db import begin_immediate
 from backend.group import compute_group_split
 from backend.itinerary import get_itinerary_and_ledger
-from backend.ledger import IdempotencyConflictError, LedgerError
+from backend.ledger import IdempotencyConflictError, LedgerError, _fetch_trip
+
+logger = logging.getLogger("hipb.emailer")
+_TOKEN_SECRET = os.getenv("HIPB_EMAIL_TOKEN_SECRET", "hipb-email-confirm-secret-2026").encode("utf-8")
 
 _BLOCKED_EMAIL_DOMAINS = {
     "example.com",
@@ -45,6 +52,62 @@ def _validate_recipient_email(email: str) -> str:
             f"Placeholder or invalid email domain rejected ({email!r}). Ask the user for their real email address."
         )
     return cleaned
+
+
+def _sign_email_payload(payload_b64: str) -> str:
+    return hmac.new(_TOKEN_SECRET, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+async def prepare_confirmation_email(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    recipient_email: str,
+) -> dict[str, Any]:
+    """Validate recipient_email and return a signed confirmation_token for 2-step email consent."""
+    validated_email = _validate_recipient_email(recipient_email)
+    await _fetch_trip(db, trip_id)
+
+    payload = {
+        "trip_id": trip_id,
+        "recipient_email": validated_email,
+        "nonce": uuid.uuid4().hex[:12],
+    }
+    payload_raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_raw).decode("ascii")
+    sig = _sign_email_payload(payload_b64)
+    token = f"{payload_b64}.{sig}"
+
+    return {
+        "status": "CONFIRMATION_REQUIRED",
+        "trip_id": trip_id,
+        "recipient_email": validated_email,
+        "confirmation_token": token,
+        "instruction": (
+            f"Spell out '{validated_email}' to the user and wait for an explicit 'Yes' "
+            "before calling send_confirmation_email with this confirmation_token."
+        ),
+    }
+
+
+def verify_confirmation_token(trip_id: str, confirmation_token: str) -> str:
+    """Verify a confirmation_token issued by prepare_confirmation_email and return recipient_email."""
+    if "." not in confirmation_token:
+        raise LedgerError("Invalid confirmation_token. Call prepare_confirmation_email first.")
+    payload_b64, sig = confirmation_token.rsplit(".", 1)
+    expected_sig = _sign_email_payload(payload_b64)
+    if not hmac.compare_digest(sig, expected_sig):
+        raise LedgerError("Invalid or tampered confirmation_token.")
+
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    except Exception as exc:
+        raise LedgerError("Malformed confirmation_token.") from exc
+
+    if payload.get("trip_id") != trip_id:
+        raise LedgerError(
+            f"confirmation_token belongs to trip {payload.get('trip_id')!r}, not {trip_id!r}."
+        )
+    return _validate_recipient_email(str(payload.get("recipient_email", "")))
 
 
 def _format_rupees(paise: int) -> str:
@@ -215,12 +278,35 @@ async def send_confirmation_email(
 
         try:
             with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+                ehlo_code, ehlo_msg = server.ehlo()
+                tls_code, tls_msg = server.starttls()
                 server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(gmail_addr, gmail_pass)
-                server.sendmail(gmail_addr, [recipient_email], msg.as_string())
+                login_code, login_msg = server.login(gmail_addr, gmail_pass)
+                refused = server.sendmail(gmail_addr, [recipient_email], msg.as_string())
+                noop_code, noop_msg = server.noop()
+                logger.info(
+                    "SMTP live send trip_id=%s recipient=%s message_id=%s "
+                    "ehlo=(%s, %r) starttls=(%s, %r) login=(%s, %r) refused=%s noop=(%s, %r)",
+                    trip_id,
+                    recipient_email,
+                    msg_id,
+                    ehlo_code,
+                    ehlo_msg,
+                    tls_code,
+                    tls_msg,
+                    login_code,
+                    login_msg,
+                    refused,
+                    noop_code,
+                    noop_msg,
+                )
         except (smtplib.SMTPException, OSError) as exc:
+            logger.error(
+                "SMTP live send FAILED trip_id=%s recipient=%s error=%s",
+                trip_id,
+                recipient_email,
+                exc,
+            )
             return {
                 "receipt_id": receipt_id,
                 "trip_id": trip_id,

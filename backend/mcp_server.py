@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, AsyncIterator
 
 import aiosqlite
+from dotenv import load_dotenv
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -22,7 +23,11 @@ from backend.decision import (
     record_rejection_note as _record_rejection_note,
     search_top_three_options as _search_top_three_options,
 )
-from backend.emailer import send_confirmation_email as _send_confirmation_email
+from backend.emailer import (
+    prepare_confirmation_email as _prepare_confirmation_email,
+    send_confirmation_email as _send_confirmation_email,
+    verify_confirmation_token as _verify_confirmation_token,
+)
 from backend.group import (
     _fetch_travelers,
     add_travelers as _add_travelers,
@@ -48,6 +53,7 @@ from backend.ledger import (
 )
 
 VALID_ITEM_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
+load_dotenv()
 
 
 @dataclass
@@ -553,6 +559,31 @@ async def compute_group_split(
 
 @mcp.tool(
     annotations=ToolAnnotations(
+        readOnlyHint=True,
+        openWorldHint=False,
+    )
+)
+async def prepare_confirmation_email(
+    ctx: Context,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    recipient_email: Annotated[str, Field(description="Recipient email address provided by the user (placeholder domains like example.com are rejected).")],
+) -> dict[str, Any]:
+    """Step 1 of 2-step email confirmation: validate recipient_email and return a confirmation_token.
+
+    Spell out the returned recipient_email to the user and wait for an explicit Yes before calling send_confirmation_email with the returned confirmation_token.
+    """
+    try:
+        return await _prepare_confirmation_email(
+            _get_db(ctx),
+            trip_id=trip_id,
+            recipient_email=recipient_email,
+        )
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
         readOnlyHint=False,
         destructiveHint=False,
         idempotentHint=True,
@@ -562,31 +593,19 @@ async def compute_group_split(
 async def send_confirmation_email(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
-    recipient_email: Annotated[str, Field(description="Verified recipient email address.")],
-    idempotency_key: Annotated[str, Field(description="Unique deterministic key to prevent duplicate email sends.")],
-    user_confirmed_address: Annotated[
-        bool,
-        Field(description="Must be True ONLY after reading and spelling out recipient_email aloud and receiving an explicit Yes from the user."),
-    ] = False,
-    dry_run: Annotated[bool, Field(description="Defaults to False (sends live via Gmail SMTP when GMAIL_ADDRESS and GMAIL_APP_PASSWORD are set). Set True to skip network SMTP.")] = False,
+    confirmation_token: Annotated[str, Field(description="Signed confirmation_token returned by prepare_confirmation_email after the user confirmed the spelled-out email address.")],
+    idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to prevent duplicate sends; defaults to confirmation_token.")] = None,
 ) -> dict[str, Any]:
-    """Send a verified itinerary, PNR, ledger reconciliation, and Hamilton split confirmation email via Gmail SMTP."""
+    """Step 2 of 2-step email confirmation: verify confirmation_token and send the live receipt via Gmail SMTP (port 587 STARTTLS)."""
     try:
-        if not user_confirmed_address:
-            return {
-                "status": "CONFIRMATION_REQUIRED",
-                "message": (
-                    f"CONFIRMATION_REQUIRED: Read and spell out '{recipient_email}' to the user "
-                    "and get an explicit Yes before calling send_confirmation_email again with "
-                    "user_confirmed_address=True."
-                ),
-            }
+        recipient_email = _verify_confirmation_token(trip_id, confirmation_token)
+        eff_key = idempotency_key or confirmation_token
         return await _send_confirmation_email(
             _get_db(ctx),
             trip_id=trip_id,
             recipient_email=recipient_email,
-            idempotency_key=idempotency_key,
-            dry_run=dry_run,
+            idempotency_key=eff_key,
+            dry_run=False,
         )
     except Exception as exc:
         _raise_tool_error(exc)
@@ -603,7 +622,7 @@ async def send_confirmation_email(
 async def reset_demo_data(
     ctx: Context,
 ) -> dict[str, Any]:
-    """Wipe all demo trips, bookings, ledger entries, rejection notes, travelers, and receipts, and re-initialize the SQLite schema."""
+    """ADMIN/JUDGE ONLY: Wipe all demo trips, bookings, ledger entries, rejection notes, travelers, and receipts, and re-initialize the SQLite schema. Never call this during a normal user conversation."""
     try:
         return await _reset_demo_data(_get_db(ctx))
     except Exception as exc:

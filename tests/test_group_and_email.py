@@ -31,6 +31,7 @@ from backend.mcp_server import (
     commit_hold as mcp_commit_hold,
     compute_group_split as mcp_compute_group_split,
     mcp,
+    prepare_confirmation_email as mcp_prepare_confirmation_email,
     reset_demo_data as mcp_reset_demo_data,
     send_confirmation_email as mcp_send_confirmation_email,
     set_category_budgets as mcp_set_category_budgets,
@@ -171,20 +172,26 @@ async def test_filter_group_dealbreakers_personal_cap_and_preferences(db):
 
 
 @pytest.mark.asyncio
-async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
-    """send_confirmation_email dry_run persists to email_receipts and MCP registers 3 new tools."""
+async def test_send_confirmation_email_dry_run_and_mcp_tools(db, monkeypatch):
+    """Two-step prepare_confirmation_email -> send_confirmation_email persists receipts and enforces token/domain checks."""
+    monkeypatch.delenv("GMAIL_ADDRESS", raising=False)
+    monkeypatch.delenv("GMAIL_APP_PASSWORD", raising=False)
+
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
 
     assert "add_travelers" in by_name
     assert "compute_group_split" in by_name
+    assert "prepare_confirmation_email" in by_name
     assert "send_confirmation_email" in by_name
 
     assert by_name["add_travelers"].annotations.read_only_hint is False
     assert by_name["add_travelers"].annotations.idempotent_hint is True
     assert by_name["compute_group_split"].annotations.read_only_hint is True
+    assert by_name["prepare_confirmation_email"].annotations.read_only_hint is True
     assert by_name["send_confirmation_email"].annotations.open_world_hint is True
     assert by_name["send_confirmation_email"].annotations.idempotent_hint is True
+    assert "dry_run" not in (by_name["send_confirmation_email"].input_schema.get("properties") or {})
 
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
 
@@ -217,41 +224,43 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db):
     split_dict = await mcp_compute_group_split(ctx, trip_id="trip-mail")
     assert split_dict["total_reconciled_paise"] == 600_000
 
-    # Hard-gate: user_confirmed_address=False returns CONFIRMATION_REQUIRED without sending
-    gate_res = await mcp_send_confirmation_email(
-        ctx,
-        trip_id="trip-mail",
-        recipient_email="ananya@gmail.com",
-        idempotency_key="rcpt-gate",
-        user_confirmed_address=False,
-        dry_run=True,
-    )
-    assert gate_res["status"] == "CONFIRMATION_REQUIRED"
-    assert "CONFIRMATION_REQUIRED:" in gate_res["message"]
-
-    # Placeholder domain rejected
     from mcp.server.mcpserver.exceptions import ToolError
 
+    # Placeholder domain rejected at Step 1
     with pytest.raises(ToolError, match="Placeholder or invalid email domain"):
-        await mcp_send_confirmation_email(
+        await mcp_prepare_confirmation_email(
             ctx,
             trip_id="trip-mail",
             recipient_email="alden@example.com",
-            idempotency_key="rcpt-bad",
-            user_confirmed_address=True,
-            dry_run=True,
         )
 
-    receipt = await mcp_send_confirmation_email(
+    # Tampered/invalid token rejected at Step 2
+    with pytest.raises(ToolError, match="Invalid"):
+        await mcp_send_confirmation_email(
+            ctx,
+            trip_id="trip-mail",
+            confirmation_token="bad-token",
+            idempotency_key="rcpt-bad-tok",
+        )
+
+    # Step 1: prepare_confirmation_email issues confirmation_token
+    prep = await mcp_prepare_confirmation_email(
         ctx,
         trip_id="trip-mail",
         recipient_email="ananya@gmail.com",
+    )
+    assert prep["status"] == "CONFIRMATION_REQUIRED"
+    assert prep["recipient_email"] == "ananya@gmail.com"
+    assert prep["confirmation_token"]
+
+    # Step 2: send_confirmation_email verifies token and sends/persists
+    receipt = await mcp_send_confirmation_email(
+        ctx,
+        trip_id="trip-mail",
+        confirmation_token=prep["confirmation_token"],
         idempotency_key="rcpt-1",
-        user_confirmed_address=True,
-        dry_run=True,
     )
     assert receipt["receipt_id"] == "rcpt-1"
-    assert receipt["dry_run"] is True
     assert receipt["delivery_status"] == "DRY_RUN"
     assert pnr in receipt["text_body"]
     assert "₹20,000 = ₹6,000 + ₹0 + ₹14,000" in receipt["text_body"]

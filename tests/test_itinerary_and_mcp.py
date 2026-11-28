@@ -267,6 +267,7 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         "set_item_participants",
         "set_category_budgets",
         "compute_group_split",
+        "prepare_confirmation_email",
         "send_confirmation_email",
         "reset_demo_data",
     }
