@@ -436,3 +436,102 @@ def test_http_app_health_and_mcp_routes():
     resp = client.get("/health")
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "service": "hear-it-pick-it-book-it"}
+
+
+@pytest.mark.asyncio
+async def test_hotel_checkin_checkout_normalization_and_late_flight_alignment(db):
+    """HOTEL 00:00/23:59 times normalize to 14:00/11:00 and align after late transit arrival."""
+    await create_trip(db, "trip-norm", "Goa", 3_000_000, "init-norm")
+
+    # Case 1: No late transit -> 00:00:00 / 23:59:00 normalize to 14:00:00 / 11:00:00
+    h1 = await hold_item(
+        db,
+        trip_id="trip-norm",
+        item_id="htl-norm-1",
+        category="HOTEL",
+        title="Verandah Goa",
+        price_paise=400_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-15T00:00:00+05:30",
+        end_iso="2026-12-17T23:59:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-norm-1",
+        expected_version=1,
+    )
+    assert h1["item"]["start_iso"] == "2026-12-15T14:00:00+05:30"
+    assert h1["item"]["end_iso"] == "2026-12-17T11:00:00+05:30"
+
+    # Case 2: Late flight landing at 16:30 on Dec 10 aligns hotel check-in to 16:30
+    await hold_item(
+        db,
+        trip_id="trip-norm",
+        item_id="flt-late",
+        category="FLIGHT",
+        title="IndiGo 6E-735",
+        price_paise=500_000,
+        cancel_fee_bps=500,
+        start_iso="2026-12-10T15:15:00+05:30",
+        end_iso="2026-12-10T16:30:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-flt-late",
+        expected_version=2,
+    )
+    await commit_hold(db, "trip-norm", "flt-late", "commit-flt-late", expected_version=3)
+
+    h2 = await hold_item(
+        db,
+        trip_id="trip-norm",
+        item_id="htl-norm-2",
+        category="HOTEL",
+        title="Palm Grove Goa",
+        price_paise=400_000,
+        cancel_fee_bps=500,
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-12T00:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-norm-2",
+        expected_version=4,
+    )
+    assert h2["item"]["start_iso"] == "2026-12-10T16:30:00+05:30"
+    assert h2["item"]["end_iso"] == "2026-12-12T11:00:00+05:30"
+
+
+@pytest.mark.asyncio
+async def test_commit_hold_returns_cancellation_policy_text(db):
+    """commit_hold MCP tool includes exact cancellation_policy_text for 0 and 500 bps."""
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await create_trip(db, "trip-pol", "Goa", 3_000_000, "init-pol")
+
+    await mcp_hold_option(
+        ctx,
+        trip_id="trip-pol",
+        item_id="pol-0",
+        category="HOTEL",
+        title="Free Hotel",
+        price_paise=200_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-11T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-pol-0",
+        expected_version=1,
+    )
+    c0 = await mcp_commit_hold(ctx, "trip-pol", "pol-0", "commit-pol-0", expected_version=2)
+    assert c0["cancellation_policy_text"] == "Free cancellation"
+
+    await mcp_hold_option(
+        ctx,
+        trip_id="trip-pol",
+        item_id="pol-500",
+        category="FLIGHT",
+        title="5% Flight",
+        price_paise=400_000,
+        cancel_fee_bps=500,
+        start_iso="2026-12-10T09:00:00+05:30",
+        end_iso="2026-12-10T10:15:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-pol-500",
+        expected_version=3,
+    )
+    c5 = await mcp_commit_hold(ctx, "trip-pol", "pol-500", "commit-pol-500", expected_version=4)
+    assert c5["cancellation_policy_text"] == "5% cancellation fee"

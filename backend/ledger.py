@@ -323,6 +323,28 @@ async def hold_item(
                         f"Item price {price_paise} exceeds available {summary['available_paise']}"
                     )
 
+                if category == "HOTEL":
+                    s_dt = datetime.fromisoformat(start_iso)
+                    if (s_dt.hour, s_dt.minute, s_dt.second) in ((0, 0, 0), (23, 59, 0)):
+                        start_iso = s_dt.replace(hour=14, minute=0, second=0, microsecond=0).isoformat()
+                    e_dt = datetime.fromisoformat(end_iso)
+                    if (e_dt.hour, e_dt.minute, e_dt.second) in ((0, 0, 0), (23, 59, 0)):
+                        end_iso = e_dt.replace(hour=11, minute=0, second=0, microsecond=0).isoformat()
+
+                    async with db.execute(
+                        "SELECT end_iso FROM itinerary_items "
+                        "WHERE trip_id = ? AND category IN ('FLIGHT', 'TRAIN', 'BUS') "
+                        "AND status IN ('CONFIRMED', 'HELD') ORDER BY end_iso DESC",
+                        (trip_id,),
+                    ) as cur:
+                        transit_rows = await cur.fetchall()
+                    hotel_start_dt = datetime.fromisoformat(start_iso)
+                    for trow in transit_rows:
+                        t_end = datetime.fromisoformat(trow["end_iso"])
+                        if t_end.date() == hotel_start_dt.date() and (t_end.hour, t_end.minute, t_end.second) > (14, 0, 0):
+                            start_iso = trow["end_iso"]
+                            break
+
                 await db.execute(
                     "INSERT INTO itinerary_items "
                     "(item_id, trip_id, category, title, status, price_paise, cancel_fee_bps, "

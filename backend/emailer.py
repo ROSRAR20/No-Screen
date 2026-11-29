@@ -440,29 +440,12 @@ async def send_confirmation_email(
         )
 
         try:
-            with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-                ehlo_code, ehlo_msg = server.ehlo()
-                tls_code, tls_msg = server.starttls()
-                server.ehlo()
-                login_code, login_msg = server.login(gmail_addr, gmail_pass)
-                refused = server.send_message(msg)
-                noop_code, noop_msg = server.noop()
-                logger.info(
-                    "SMTP live send trip_id=%s recipient=%s message_id=%s "
-                    "ehlo=(%s, %r) starttls=(%s, %r) login=(%s, %r) refused=%s noop=(%s, %r)",
-                    trip_id,
-                    recipient_email,
-                    msg_id,
-                    ehlo_code,
-                    ehlo_msg,
-                    tls_code,
-                    tls_msg,
-                    login_code,
-                    login_msg,
-                    refused,
-                    noop_code,
-                    noop_msg,
-                )
+            server = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+            ehlo_code, ehlo_msg = server.ehlo()
+            tls_code, tls_msg = server.starttls()
+            server.ehlo()
+            login_code, login_msg = server.login(gmail_addr, gmail_pass)
+            refused = server.send_message(msg)
         except (smtplib.SMTPException, OSError) as exc:
             logger.error(
                 "SMTP live send FAILED trip_id=%s recipient=%s error=%s",
@@ -482,6 +465,28 @@ async def send_confirmation_email(
                 "delivery_status": "FAILED",
                 "smtp_error": str(exc),
             }
+
+        try:
+            noop_code, noop_msg = server.noop()
+            logger.info(
+                "SMTP live send trip_id=%s recipient=%s message_id=%s "
+                "ehlo=(%s, %r) starttls=(%s, %r) login=(%s, %r) refused=%s noop=(%s, %r)",
+                trip_id,
+                recipient_email,
+                msg_id,
+                ehlo_code,
+                ehlo_msg,
+                tls_code,
+                tls_msg,
+                login_code,
+                login_msg,
+                refused,
+                noop_code,
+                noop_msg,
+            )
+            server.quit()
+        except Exception as exc:
+            logger.warning("Post-send SMTP cleanup/logging warning: %s", exc)
         provider_message_id = msg_id
         delivery_status = "LIVE_SENT"
 

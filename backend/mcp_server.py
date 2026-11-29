@@ -302,13 +302,20 @@ async def commit_hold(
     Releases the hold, debits the ledger, increments itinerary_version, and returns the verified item (with PNR) and updated ledger summary.
     """
     try:
-        return await _commit_hold(
+        res = await _commit_hold(
             _get_db(ctx),
             trip_id=trip_id,
             item_id=item_id,
             idempotency_key=idempotency_key,
             expected_version=expected_version,
         )
+        fee_bps = int(res["item"]["cancel_fee_bps"])
+        res["cancellation_policy_text"] = (
+            "Free cancellation"
+            if fee_bps == 0
+            else f"{fee_bps / 100:g}% cancellation fee"
+        )
+        return res
     except Exception as exc:
         _raise_tool_error(exc)
 
