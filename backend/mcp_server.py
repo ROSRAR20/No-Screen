@@ -130,14 +130,14 @@ def _raise_tool_error(exc: Exception) -> None:
 )
 async def create_trip(
     ctx: Context,
-    trip_id: Annotated[str, Field(description="Unique identifier for the trip (e.g. 'trip-goa-01').")],
+    trip_id: Annotated[str, Field(description="Fresh, unique identifier for each new trip (e.g. 'trip-goa-a1b2c3'); never reuse 'trip-goa-01' across separate trips.")],
     destination: Annotated[str, Field(description="Destination city or code (e.g. 'Goa', 'Jaipur', 'Kochi', 'Coorg').")],
     budget_paise: Annotated[int, Field(description="Total trip budget in integer paise (1 INR = 100 paise, e.g. 3500000 for 35,000 INR).")],
     idempotency_key: Annotated[str, Field(description="Unique deterministic key to prevent duplicate trip creation on retries.")],
 ) -> dict[str, Any]:
-    """Create a new trip with an exact integer-paise budget and record its initial BUDGET_INIT ledger entry.
+    """Create a new trip with a unique trip_id, exact integer-paise budget, and initial BUDGET_INIT ledger entry.
 
-    Returns the persisted trip record, itinerary_version (starting at 1), and initial ledger summary.
+    Always supply a fresh unique trip_id for every new trip. Returns the persisted trip record, itinerary_version (starting at 1), and initial ledger summary.
     """
     try:
         return await _create_trip(_get_db(ctx), trip_id, destination, budget_paise, idempotency_key)
@@ -160,7 +160,7 @@ async def search_top_three_options(
     end_iso: Annotated[str, Field(description="ISO-8601 end date/time (e.g. '2026-12-12T23:59:00+05:30').")],
     origin: Annotated[str | None, Field(description="Origin city or airport code for FLIGHT/TRAIN/BUS (e.g. 'Bengaluru' or 'BLR').")] = None,
     nights: Annotated[int, Field(description="Number of nights for HOTEL searches (defaults to 1).")] = 1,
-    travelers_count: Annotated[int, Field(description="Number of travelers for FLIGHT/TRAIN/BUS/ACTIVITY pricing (defaults to 1).")] = 1,
+    travelers_count: Annotated[int, Field(description="Number of travelers for FLIGHT/TRAIN/BUS/ACTIVITY pricing (if omitted or 1, automatically uses the trip's recorded travelers count when > 1).")] = 1,
     prefer_nonstop: Annotated[bool, Field(description="Whether to boost nonstop options in Balanced ranking.")] = False,
 ) -> dict[str, Any]:
     """Search the catalog and return at most 3 ranked Rule-of-Three options (best_value, balanced, convenience).

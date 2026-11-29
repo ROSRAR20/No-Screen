@@ -35,3 +35,8 @@ def test_voice_agent_imports_cleanly(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "groq")
     adapter = agent_mod._build_llm()
     assert isinstance(adapter, llm.FallbackAdapter)
+
+    a1 = agent_mod.TravelBookingAgent()
+    a2 = agent_mod.TravelBookingAgent()
+    assert "Current session trip_id prefix: trip-" in a1.instructions
+    assert a1.instructions != a2.instructions

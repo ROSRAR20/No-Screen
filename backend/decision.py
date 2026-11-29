@@ -340,6 +340,20 @@ async def search_top_three_options(
     )
     summary = await get_ledger_summary(db, trip_id)
     available_paise = int(summary["available_paise"])
+    if travelers_count <= 1:
+        async with db.execute(
+            "SELECT COUNT(*) AS cnt FROM travelers WHERE trip_id = ?",
+            (trip_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        recorded_travelers = int(row["cnt"]) if row is not None else 0
+        if recorded_travelers > 1:
+            travelers_count = recorded_travelers
+            logger.info(
+                "Auto-applied recorded traveler count=%d for trip_id=%s",
+                travelers_count,
+                trip_id,
+            )
     category_budgets = await get_category_budgets(db, trip_id)
     category_cap_paise = category_budgets.get(cat)
     effective_cap_paise = (

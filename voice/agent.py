@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 
 from dotenv import load_dotenv
 from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, llm, mcp
@@ -25,8 +26,15 @@ DEFAULT_GROQ_MODELS = (
 class TravelBookingAgent(Agent):
     """Voice-first travel booking agent backed by the MCP server."""
 
-    def __init__(self) -> None:
-        super().__init__(instructions=SYSTEM_PROMPT)
+    def __init__(self, session_suffix: str | None = None) -> None:
+        suffix = session_suffix or uuid.uuid4().hex[:6]
+        instructions = (
+            f"{SYSTEM_PROMPT}\n\n"
+            f"Current session trip_id prefix: trip-{suffix}. "
+            f"ALWAYS use a fresh trip_id with this suffix (e.g. trip-goa-{suffix}) "
+            "when calling create_trip—never reuse 'trip-goa-01'."
+        )
+        super().__init__(instructions=instructions)
 
 
 def _build_llm():
@@ -88,20 +96,24 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
 
     mcp_url = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8765/mcp")
+    session_suffix = uuid.uuid4().hex[:6]
     session = AgentSession(
         vad=silero.VAD.load(min_speech_duration=0.25, activation_threshold=0.65),
         stt=deepgram.STT(
             model="nova-3",
             language="en-IN",
             keyterm=DEEPGRAM_KEYTERMS,
+            endpointing_ms=800,
         ),
         llm=_build_llm(),
         tts=deepgram.TTS(model="aura-2-thalia-en"),
         mcp_servers=[mcp.MCPServerHTTP(url=mcp_url)],
         max_tool_steps=6,
-        preemptive_generation=False,
-        min_interruption_duration=0.6,
-        min_interruption_words=2,
+        turn_handling={
+            "endpointing": {"mode": "dynamic", "min_delay": 1.0, "max_delay": 3.5},
+            "interruption": {"min_duration": 0.6, "min_words": 2},
+            "preemptive_generation": {"enabled": False},
+        },
     )
 
     @session.on("user_input_transcribed")
@@ -125,7 +137,7 @@ async def entrypoint(ctx: JobContext) -> None:
             )
 
     await session.start(
-        agent=TravelBookingAgent(),
+        agent=TravelBookingAgent(session_suffix=session_suffix),
         room=ctx.room,
     )
 

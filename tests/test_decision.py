@@ -15,6 +15,7 @@ from backend.decision import (
     record_rejection_note,
     search_top_three_options,
 )
+from backend.group import add_travelers
 from backend.ledger import commit_hold, create_trip, hold_item, set_category_budgets
 
 
@@ -493,3 +494,33 @@ async def test_category_budgets_filter_hotels_exceeding_hotel_cap(db):
     for opt in res.options:
         assert opt.total_price_paise <= 400_000
     assert any("category budget cap" in s for s in res.dropped_summary)
+
+
+@pytest.mark.asyncio
+async def test_search_auto_uses_recorded_trip_traveler_count(db):
+    """When travelers_count is left at default 1, search uses the trip's recorded traveler count."""
+    await create_trip(db, "trip-3pax", "Goa", 10_000_000, "init-3pax")
+    await add_travelers(
+        db,
+        "trip-3pax",
+        [
+            {"traveler_id": "p1", "name": "Alden", "email": "alden@gmail.com"},
+            {"traveler_id": "p2", "name": "Riya", "email": "riya@gmail.com"},
+            {"traveler_id": "p3", "name": "Kabir", "email": "kabir@gmail.com"},
+        ],
+    )
+
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    # Omit travelers_count (defaults to 1)
+    res = await search_top_three_options(
+        db,
+        trip_id="trip-3pax",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-10T00:00:00+05:30",
+        end_iso="2026-12-10T23:59:00+05:30",
+    )
+    assert len(res.options) == 3
+    for opt in res.options:
+        assert opt.total_price_paise == flights_by_id[opt.option_id]["price_paise"] * 3
