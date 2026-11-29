@@ -311,13 +311,52 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         expected_version=1,
     )
     assert hold_res["item"]["status"] == "HELD"
+    expected_policy = (
+        "Free cancellation"
+        if chosen["cancel_fee_bps"] == 0
+        else f"{chosen['cancel_fee_bps'] / 100:g}% cancellation fee"
+    )
+    assert hold_res["cancellation_policy_text"] == expected_policy
 
-    commit_res = await mcp_commit_hold(ctx, "trip-mcp", "mcp-flt-1", "mcp-commit-1", expected_version=2)
+    # Explicit checks for 0 bps and 500 bps cancellation_policy_text
+    zero_hold = await mcp_hold_option(
+        ctx,
+        trip_id="trip-mcp",
+        item_id="mcp-htl-0",
+        category="HOTEL",
+        title="Free Cancel Stay",
+        price_paise=100_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-11T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="mcp-hold-0bps",
+        expected_version=2,
+    )
+    assert zero_hold["cancellation_policy_text"] == "Free cancellation"
+
+    five_hold = await mcp_hold_option(
+        ctx,
+        trip_id="trip-mcp",
+        item_id="mcp-htl-5",
+        category="HOTEL",
+        title="5% Cancel Stay",
+        price_paise=100_000,
+        cancel_fee_bps=500,
+        start_iso="2026-12-11T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="mcp-hold-500bps",
+        expected_version=3,
+    )
+    assert five_hold["cancellation_policy_text"] == "5% cancellation fee"
+
+    commit_res = await mcp_commit_hold(ctx, "trip-mcp", "mcp-flt-1", "mcp-commit-1", expected_version=4)
     assert commit_res["item"]["status"] == "CONFIRMED"
 
     state = await mcp_get_itinerary_and_ledger(ctx, "trip-mcp")
-    assert state["itinerary_version"] == 3
-    assert len(state["items"]) == 1
+    assert state["itinerary_version"] == 5
+    assert len(state["items"]) == 3
 
     # Domain error maps to ToolError
     with pytest.raises(ToolError, match="Stale itinerary version"):
@@ -381,3 +420,19 @@ async def test_transit_arrival_shift_flags_transfer_pickup_adjustment(db):
         new_end_iso="2026-12-10T16:00:00+05:30",
     )
     assert any("transfer_pickup_adjustment" in w and "trf-1" in w for w in preview.affected_items)
+
+
+def test_http_app_health_and_mcp_routes():
+    """GET /health returns 200 OK without touching SQLite while /mcp remains mounted."""
+    from starlette.testclient import TestClient
+    from backend.mcp_server import create_http_app
+
+    app = create_http_app()
+    route_paths = {getattr(r, "path", None) for r in app.router.routes}
+    assert "/health" in route_paths
+    assert "/mcp" in route_paths
+
+    client = TestClient(app)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "service": "hear-it-pick-it-book-it"}

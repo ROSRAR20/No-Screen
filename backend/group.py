@@ -97,8 +97,14 @@ async def add_travelers(
                     name = excluded.name,
                     email = excluded.email,
                     split_weight = excluded.split_weight,
-                    max_personal_budget_paise = excluded.max_personal_budget_paise,
-                    preferences_json = excluded.preferences_json
+                    max_personal_budget_paise = COALESCE(
+                        excluded.max_personal_budget_paise,
+                        travelers.max_personal_budget_paise
+                    ),
+                    preferences_json = CASE
+                        WHEN excluded.preferences_json = '{}' THEN travelers.preferences_json
+                        ELSE excluded.preferences_json
+                    END
                 """,
                 (tid, trip_id, name, email, weight, max_cap_val, prefs_json),
             )

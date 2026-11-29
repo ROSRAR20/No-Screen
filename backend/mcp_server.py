@@ -268,9 +268,15 @@ async def hold_option(
             idempotency_key=idempotency_key,
             expected_version=expected_version,
         )
+        fee_bps = int(res["item"]["cancel_fee_bps"])
         res["hold_id"] = res["item"]["item_id"]
         res["price_rupees"] = res["item"]["price_rupees"]
         res["available_rupees"] = res["ledger"]["available_rupees"]
+        res["cancellation_policy_text"] = (
+            "Free cancellation"
+            if fee_bps == 0
+            else f"{fee_bps / 100:g}% cancellation fee"
+        )
         return res
     except Exception as exc:
         _raise_tool_error(exc)
@@ -634,13 +640,27 @@ async def reset_demo_data(
         _raise_tool_error(exc)
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    port = int(os.getenv("PORT", os.getenv("MCP_PORT", "8765")))
-    import uvicorn
+def create_http_app():
+    """Build the ASGI app with /mcp (Streamable HTTP) and a zero-DB /health keep-alive route."""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
 
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         transport_security=transport_security,
     )
+
+    async def health(request):
+        return JSONResponse({"status": "ok", "service": "hear-it-pick-it-book-it"})
+
+    app.router.routes.insert(0, Route("/health", health, methods=["GET"]))
+    return app
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    port = int(os.getenv("PORT", os.getenv("MCP_PORT", "8765")))
+    import uvicorn
+
+    app = create_http_app()
     uvicorn.run(app, host="0.0.0.0", port=port)

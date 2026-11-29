@@ -455,3 +455,56 @@ async def test_cap_and_redistribute_water_filling_group_split(db):
 
     owed = {t["name"]: t["owed_paise"] for t in split_dict["travelers"]}
     assert owed == {"Riya": 900_000, "Alden": 1_050_000, "Kabir": 1_050_000}
+
+
+@pytest.mark.asyncio
+async def test_add_travelers_preserves_existing_personal_budget_caps(db):
+    """Updating or adding travelers does not wipe another traveler's max_personal_budget_paise."""
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await create_trip(db, "trip-keep", "Goa", 5_000_000, "init-keep")
+
+    await mcp_add_travelers(
+        ctx,
+        trip_id="trip-keep",
+        travelers=[
+            {
+                "traveler_id": "t-riya",
+                "name": "Riya",
+                "email": "riya@gmail.com",
+                "split_weight": 1,
+                "max_personal_budget_paise": 900_000,
+                "preferences": {"required_amenities": ["veg_breakfast"]},
+            },
+            {
+                "traveler_id": "t-kabir",
+                "name": "Kabir",
+                "email": "kabir@gmail.com",
+                "split_weight": 1,
+            },
+        ],
+    )
+
+    # Later call adds Alden and updates Riya's email without passing max_personal_budget_paise
+    updated = await mcp_add_travelers(
+        ctx,
+        trip_id="trip-keep",
+        travelers=[
+            {
+                "traveler_id": "t-alden",
+                "name": "Alden",
+                "email": "alden@gmail.com",
+                "split_weight": 1,
+            },
+            {
+                "traveler_id": "t-riya",
+                "name": "Riya",
+                "email": "riya.sharma@gmail.com",
+                "split_weight": 1,
+            },
+        ],
+    )
+    by_id = {t["traveler_id"]: t for t in updated}
+    assert len(by_id) == 3
+    assert by_id["t-riya"]["email"] == "riya.sharma@gmail.com"
+    assert by_id["t-riya"]["max_personal_budget_paise"] == 900_000
+    assert by_id["t-riya"]["preferences"] == {"required_amenities": ["veg_breakfast"]}

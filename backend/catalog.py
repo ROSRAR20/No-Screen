@@ -107,6 +107,7 @@ def _build_flights_for_route(
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
+        arr_total = dep_hr + (dur / 60.0)
         flights.append(
             {
                 "option_id": f"FLT-{prefix}-{idx:02d}",
@@ -116,6 +117,8 @@ def _build_flights_for_route(
                 "airline": airline,
                 "flight_number": fnum,
                 "departure_hour": dep_hr,
+                "arrival_hour": round(arr_total % 24.0, 2),
+                "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
                 "stops": stops,
                 "price_paise": price,
@@ -219,6 +222,7 @@ def _build_trains_for_route(
     for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
+        arr_total = dep_hr + (dur / 60.0)
         trains.append(
             {
                 "option_id": f"TRN-{prefix}-{idx:02d}",
@@ -228,6 +232,8 @@ def _build_trains_for_route(
                 "operator": "Indian Railways",
                 "train_number": num,
                 "departure_hour": dep_hr,
+                "arrival_hour": round(arr_total % 24.0, 2),
+                "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
                 "stops": stops,
                 "price_paise": price,
@@ -267,6 +273,7 @@ def _build_buses_for_route(
     for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
+        arr_total = dep_hr + (dur / 60.0)
         buses.append(
             {
                 "option_id": f"BUS-{prefix}-{idx:02d}",
@@ -276,6 +283,8 @@ def _build_buses_for_route(
                 "operator": name,
                 "bus_number": num,
                 "departure_hour": dep_hr,
+                "arrival_hour": round(arr_total % 24.0, 2),
+                "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
                 "stops": stops,
                 "price_paise": price,
