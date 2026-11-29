@@ -232,25 +232,56 @@ async def create_trip(
 
     now_iso = _utc_now().isoformat()
     async with begin_immediate(db):
-        already_exists = await _check_idempotency(
-            db,
-            (idempotency_key,),
-            expected_trip_id=trip_id,
-            expected_item_id=None,
-            expected_types=("BUDGET_INIT",),
-        )
-        if not already_exists:
-            await db.execute(
-                "INSERT INTO trips (trip_id, destination, budget_paise, itinerary_version, created_at) "
-                "VALUES (?, ?, ?, 1, ?)",
-                (trip_id, destination, budget_paise, now_iso),
+        async with db.execute(
+            "SELECT budget_paise FROM trips WHERE trip_id = ?",
+            (trip_id,),
+        ) as cur:
+            existing_trip = await cur.fetchone()
+
+        if existing_trip is not None and int(existing_trip["budget_paise"]) != budget_paise:
+            async with db.execute(
+                "SELECT COUNT(*) AS cnt FROM itinerary_items WHERE trip_id = ?",
+                (trip_id,),
+            ) as cur:
+                item_count = int((await cur.fetchone())["cnt"])
+            if item_count == 0:
+                current_budget = int(existing_trip["budget_paise"])
+                if budget_paise < current_budget:
+                    raise LedgerError(
+                        "Cannot decrease budget below initialized amount in append-only ledger"
+                    )
+                delta_paise = budget_paise - current_budget
+                await db.execute(
+                    "UPDATE trips SET budget_paise = ? WHERE trip_id = ?",
+                    (budget_paise, trip_id),
+                )
+                adjust_key = f"{idempotency_key}:BUDGET_ADJUST:{budget_paise}"
+                await db.execute(
+                    "INSERT INTO ledger_entries "
+                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                    "VALUES (?, NULL, ?, 'BUDGET_ADJUST', ?, 'Pre-booking budget correction', ?)",
+                    (trip_id, adjust_key, delta_paise, now_iso),
+                )
+        else:
+            already_exists = await _check_idempotency(
+                db,
+                (idempotency_key,),
+                expected_trip_id=trip_id,
+                expected_item_id=None,
+                expected_types=("BUDGET_INIT",),
             )
-            await db.execute(
-                "INSERT INTO ledger_entries "
-                "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                "VALUES (?, NULL, ?, 'BUDGET_INIT', ?, 'Initial trip budget', ?)",
-                (trip_id, idempotency_key, budget_paise, now_iso),
-            )
+            if not already_exists:
+                await db.execute(
+                    "INSERT INTO trips (trip_id, destination, budget_paise, itinerary_version, created_at) "
+                    "VALUES (?, ?, ?, 1, ?)",
+                    (trip_id, destination, budget_paise, now_iso),
+                )
+                await db.execute(
+                    "INSERT INTO ledger_entries "
+                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                    "VALUES (?, NULL, ?, 'BUDGET_INIT', ?, 'Initial trip budget', ?)",
+                    (trip_id, idempotency_key, budget_paise, now_iso),
+                )
 
     trip = await _fetch_trip(db, trip_id)
     summary = await get_ledger_summary(db, trip_id)

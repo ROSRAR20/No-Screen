@@ -312,3 +312,16 @@ async def test_bulletproof_idempotent_hold_and_commit_different_keys(db):
         "SELECT COUNT(*) FROM ledger_entries WHERE item_id = 'flt-replay' AND entry_type = 'BOOK_DEBIT'"
     ) as cur:
         assert (await cur.fetchone())[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_create_trip_budget_correction_before_booking(db):
+    """Calling create_trip with a higher budget before any bookings updates budget and available."""
+    first = await create_trip(db, "trip-corr", "Goa", 3_500_000, "init-corr-1")
+    assert first["budget_paise"] == 3_500_000
+    assert first["ledger"]["available_paise"] == 3_500_000
+
+    updated = await create_trip(db, "trip-corr", "Goa", 6_000_000, "init-corr-2")
+    assert updated["budget_paise"] == 6_000_000
+    assert updated["ledger"]["budget_paise"] == 6_000_000
+    assert updated["ledger"]["available_paise"] == 6_000_000
