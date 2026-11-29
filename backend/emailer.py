@@ -11,10 +11,10 @@ import logging
 import os
 import smtplib
 import uuid
-from datetime import datetime, timezone
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from typing import Any
+from urllib.parse import urlencode
 
 import aiosqlite
 
@@ -118,6 +118,135 @@ def _format_rupees(paise: int) -> str:
     return f"{sign}₹{abs_p / 100:,.2f}"
 
 
+def _parse_iso_aware(iso_str: str) -> datetime:
+    dt = datetime.fromisoformat(iso_str)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    return dt
+
+
+def _to_utc_cal_stamp(iso_str: str) -> str:
+    return _parse_iso_aware(iso_str).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _format_timeline_window(start_iso: str, end_iso: str) -> str:
+    s_dt = _parse_iso_aware(start_iso)
+    e_dt = _parse_iso_aware(end_iso)
+    s_time = s_dt.strftime("%I:%M %p").lstrip("0")
+    e_time = e_dt.strftime("%I:%M %p").lstrip("0")
+    if s_dt.date() == e_dt.date():
+        return f"{s_dt.strftime('%b %d, %Y')} {s_time} – {e_time}"
+    return f"{s_dt.strftime('%b %d, %Y')} {s_time} – {e_dt.strftime('%b %d, %Y')} {e_time}"
+
+
+def _google_calendar_url(item: dict[str, Any], destination: str) -> str:
+    pnr = item.get("pnr") or "N/A"
+    title = f"[{item['category']}] {item['title']} (PNR: {pnr})"
+    dates = f"{_to_utc_cal_stamp(item['start_iso'])}/{_to_utc_cal_stamp(item['end_iso'])}"
+    amt = _format_rupees(int(item["price_paise"]))
+    details = (
+        f"Trip to {destination} | Category: {item['category']} | PNR: {pnr} | Price: {amt}"
+    )
+    params = urlencode(
+        {
+            "action": "TEMPLATE",
+            "text": title,
+            "dates": dates,
+            "details": details,
+        }
+    )
+    return f"https://calendar.google.com/calendar/render?{params}"
+
+
+def _ics_escape(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+    )
+
+
+def generate_itinerary_ics(
+    trip_id: str,
+    destination: str,
+    items: list[dict[str, Any]],
+) -> str:
+    """Generate an RFC 5545 VCALENDAR string with VEVENTs and VALARMs using strict CRLF."""
+    active_items = sorted(
+        (i for i in items if i["status"] in ("CONFIRMED", "MODIFIED")),
+        key=lambda i: _parse_iso_aware(i["start_iso"]),
+    )
+    dtstamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Hear It Pick It Book It//SEED 2026//EN",
+        "METHOD:PUBLISH",
+        "CALSCALE:GREGORIAN",
+    ]
+    for item in active_items:
+        pnr = item.get("pnr") or "N/A"
+        amt = _format_rupees(int(item["price_paise"]))
+        summary = f"[{item['category']}] {item['title']} (PNR: {pnr})"
+        description = (
+            f"Trip to {destination} | PNR: {pnr} | Category: {item['category']} | Price: {amt}"
+        )
+        trigger = (
+            "-PT2H"
+            if item["category"] in ("FLIGHT", "TRAIN", "BUS", "TRANSFER")
+            else "-PT30M"
+        )
+        lines.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:{trip_id}-{item['item_id']}@hearitpickitbookit",
+                f"DTSTAMP:{dtstamp}",
+                f"DTSTART:{_to_utc_cal_stamp(item['start_iso'])}",
+                f"DTEND:{_to_utc_cal_stamp(item['end_iso'])}",
+                f"SUMMARY:{_ics_escape(summary)}",
+                f"DESCRIPTION:{_ics_escape(description)}",
+                "BEGIN:VALARM",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{_ics_escape('Upcoming: ' + item['title'])}",
+                f"TRIGGER:{trigger}",
+                "END:VALARM",
+                "END:VEVENT",
+            ]
+        )
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def build_confirmation_email_message(
+    *,
+    sender_email: str,
+    recipient_email: str,
+    subject: str,
+    text_body: str,
+    html_body: str,
+    ics_content: str,
+    message_id: str,
+) -> EmailMessage:
+    """Construct an EmailMessage with plain, HTML, and text/calendar itinerary.ics."""
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender_email
+    msg["To"] = recipient_email
+    msg["Message-ID"] = message_id
+    msg.set_content(text_body, subtype="plain", charset="utf-8")
+    msg.add_alternative(html_body, subtype="html", charset="utf-8")
+    msg.add_attachment(
+        ics_content.encode("utf-8"),
+        maintype="text",
+        subtype="calendar",
+        filename="itinerary.ics",
+        params={"charset": "utf-8", "method": "PUBLISH"},
+    )
+    return msg
+
+
 def _build_receipt_bodies(
     trip_id: str,
     destination: str,
@@ -130,13 +259,36 @@ def _build_receipt_bodies(
     relevant_items = [
         i for i in items if i["status"] in ("CONFIRMED", "MODIFIED", "CANCELLED")
     ]
+    timeline_items = sorted(
+        (i for i in items if i["status"] in ("CONFIRMED", "MODIFIED")),
+        key=lambda i: _parse_iso_aware(i["start_iso"]),
+    )
 
     text_lines = [
         f"Trip ID: {trip_id}",
         f"Destination: {destination}",
         "",
-        "Itinerary Items:",
+        "Trip Timeline:",
     ]
+    timeline_html_items = []
+    for item in timeline_items:
+        pnr = item.get("pnr") or "N/A"
+        window = _format_timeline_window(item["start_iso"], item["end_iso"])
+        gcal_url = _google_calendar_url(item, destination)
+        text_lines.append(
+            f"- {window} | [{item['category']}] {item['title']} | PNR: {pnr} | Add to Google Calendar: {gcal_url}"
+        )
+        timeline_html_items.append(
+            f"<li><strong>{html.escape(window)}</strong> — "
+            f"[{html.escape(item['category'])}] {html.escape(item['title'])} "
+            f"(PNR: <code>{html.escape(str(pnr))}</code>) "
+            f"<a href=\"{html.escape(gcal_url)}\">Add to Google Calendar</a></li>"
+        )
+    if not timeline_items:
+        text_lines.append("- No confirmed items scheduled yet.")
+        timeline_html_items.append("<li>No confirmed items scheduled yet.</li>")
+
+    text_lines.extend(["", "Itinerary Items:"])
     html_rows = []
     for item in relevant_items:
         pnr = item.get("pnr") or "N/A"
@@ -193,6 +345,9 @@ def _build_receipt_bodies(
         f"<h2>{html.escape(subject)}</h2>"
         f"<p><strong>Trip ID:</strong> {html.escape(trip_id)} | "
         f"<strong>Destination:</strong> {html.escape(destination)}</p>"
+        f"<h3>Trip Timeline</h3>"
+        f"<ul>{''.join(timeline_html_items)}</ul>"
+        f"<h3>Itinerary Items</h3>"
         f"<table border='1' cellpadding='6' cellspacing='0'>"
         f"<tr><th>Status</th><th>Category</th><th>Title</th><th>PNR</th><th>Amount</th></tr>"
         f"{''.join(html_rows)}"
@@ -229,6 +384,11 @@ async def send_confirmation_email(
         ledger=state["ledger"],
         group_split=group_split,
     )
+    ics_content = generate_itinerary_ics(
+        trip_id=trip_id,
+        destination=state["destination"],
+        items=state["items"],
+    )
 
     receipt_id = idempotency_key
 
@@ -251,6 +411,7 @@ async def send_confirmation_email(
             "subject": subject,
             "text_body": text_body,
             "html_body": html_body,
+            "ics_content": ics_content,
             "dry_run": dry_run or is_mock,
             "delivery_status": "DRY_RUN" if (dry_run or is_mock) else "LIVE_SENT",
             "smtp_error": None,
@@ -268,13 +429,15 @@ async def send_confirmation_email(
         delivery_status = "DRY_RUN"
     else:
         msg_id = f"<{uuid.uuid4().hex}@hipb.local>"
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = gmail_addr
-        msg["To"] = recipient_email
-        msg["Message-ID"] = msg_id
-        msg.attach(MIMEText(text_body, "plain", "utf-8"))
-        msg.attach(MIMEText(html_body, "html", "utf-8"))
+        msg = build_confirmation_email_message(
+            sender_email=gmail_addr,
+            recipient_email=recipient_email,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            ics_content=ics_content,
+            message_id=msg_id,
+        )
 
         try:
             with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
@@ -282,7 +445,7 @@ async def send_confirmation_email(
                 tls_code, tls_msg = server.starttls()
                 server.ehlo()
                 login_code, login_msg = server.login(gmail_addr, gmail_pass)
-                refused = server.sendmail(gmail_addr, [recipient_email], msg.as_string())
+                refused = server.send_message(msg)
                 noop_code, noop_msg = server.noop()
                 logger.info(
                     "SMTP live send trip_id=%s recipient=%s message_id=%s "
@@ -314,6 +477,7 @@ async def send_confirmation_email(
                 "provider_message_id": None,
                 "sent_at": None,
                 "subject": subject,
+                "ics_content": ics_content,
                 "dry_run": False,
                 "delivery_status": "FAILED",
                 "smtp_error": str(exc),
@@ -342,6 +506,7 @@ async def send_confirmation_email(
         "subject": subject,
         "text_body": text_body,
         "html_body": html_body,
+        "ics_content": ics_content,
         "dry_run": use_dry_run,
         "delivery_status": delivery_status,
         "smtp_error": None,

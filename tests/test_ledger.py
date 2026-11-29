@@ -261,3 +261,54 @@ def test_hamilton_split_exact_conservation():
     result = hamilton_split(1_000_001, {"c": 1, "a": 1, "b": 1})
     assert result == {"a": 333_334, "b": 333_334, "c": 333_333}
     assert sum(result.values()) == 1_000_001
+
+
+@pytest.mark.asyncio
+async def test_bulletproof_idempotent_hold_and_commit_different_keys(db):
+    """Repeated hold_item and commit_hold with different keys/stale version never double-charge."""
+    await create_trip(db, "trip-replay", "Goa", 2_000_000, "init-replay")
+
+    h1 = await hold_item(
+        db,
+        trip_id="trip-replay",
+        item_id="flt-replay",
+        category="FLIGHT",
+        title="IndiGo 6E-735",
+        price_paise=450_000,
+        cancel_fee_bps=1000,
+        start_iso="2026-12-10T14:40:00+05:30",
+        end_iso="2026-12-10T15:55:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-key-a",
+        expected_version=1,
+    )
+    h2 = await hold_item(
+        db,
+        trip_id="trip-replay",
+        item_id="flt-replay",
+        category="FLIGHT",
+        title="IndiGo 6E-735",
+        price_paise=450_000,
+        cancel_fee_bps=1000,
+        start_iso="2026-12-10T14:40:00+05:30",
+        end_iso="2026-12-10T15:55:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-key-b",
+        expected_version=1,
+    )
+    assert h2.get("idempotent_replay") is True
+    assert h2["ledger"]["active_holds_paise"] == 450_000
+    assert h2["itinerary_version"] == h1["itinerary_version"] == 2
+
+    c1 = await commit_hold(db, "trip-replay", "flt-replay", "commit-key-1", expected_version=2)
+    c2 = await commit_hold(db, "trip-replay", "flt-replay", "commit-key-2", expected_version=2)
+    assert c2.get("idempotent_replay") is True
+    assert c1["item"]["pnr"] == c2["item"]["pnr"]
+    assert c2["ledger"]["net_committed_paise"] == 450_000
+    assert c2["ledger"]["active_holds_paise"] == 0
+    assert c2["itinerary_version"] == c1["itinerary_version"] == 3
+
+    async with db.execute(
+        "SELECT COUNT(*) FROM ledger_entries WHERE item_id = 'flt-replay' AND entry_type = 'BOOK_DEBIT'"
+    ) as cur:
+        assert (await cur.fetchone())[0] == 1

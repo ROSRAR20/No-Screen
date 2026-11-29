@@ -10,7 +10,7 @@ import pytest_asyncio
 
 from backend.catalog import get_hotels
 from backend.db import init_db
-from backend.emailer import send_confirmation_email
+from backend.emailer import build_confirmation_email_message, send_confirmation_email
 from backend.group import (
     add_travelers,
     compute_group_split,
@@ -263,7 +263,31 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db, monkeypatch):
     assert receipt["receipt_id"] == "rcpt-1"
     assert receipt["delivery_status"] == "DRY_RUN"
     assert pnr in receipt["text_body"]
+    assert "Trip Timeline:" in receipt["text_body"]
+    assert "calendar.google.com/calendar/render" in receipt["text_body"]
     assert "₹20,000 = ₹6,000 + ₹0 + ₹14,000" in receipt["text_body"]
+
+    ics = receipt["ics_content"]
+    assert "\r\n" in ics
+    assert "BEGIN:VCALENDAR\r\n" in ics
+    assert "BEGIN:VEVENT\r\n" in ics
+    assert f"UID:trip-mail-flt-mail@hearitpickitbookit\r\n" in ics
+    assert "BEGIN:VALARM\r\n" in ics
+    assert "TRIGGER:-PT2H\r\n" in ics
+    assert "END:VCALENDAR\r\n" in ics
+
+    msg = build_confirmation_email_message(
+        sender_email="hipb@gmail.com",
+        recipient_email="ananya@gmail.com",
+        subject=receipt["subject"],
+        text_body=receipt["text_body"],
+        html_body=receipt["html_body"],
+        ics_content=ics,
+        message_id="<test@hipb.local>",
+    )
+    raw_mime = msg.as_string()
+    assert 'Content-Type: text/calendar; charset="utf-8"; method="PUBLISH"' in raw_mime
+    assert 'filename="itinerary.ics"' in raw_mime
 
     # Idempotent retry returns identical receipt row without duplicate insert
     retry = await send_confirmation_email(

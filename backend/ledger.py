@@ -278,6 +278,7 @@ async def hold_item(
     now_dt = _utc_now()
     now_iso = now_dt.isoformat()
     expires_iso = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
+    idempotent_replay = False
 
     async with begin_immediate(db):
         already_exists = await _check_idempotency(
@@ -289,49 +290,74 @@ async def hold_item(
         )
         if not already_exists:
             trip = await _fetch_trip(db, trip_id)
-            if trip["itinerary_version"] != expected_version:
-                raise StaleVersionError(
-                    f"Expected version {expected_version}, current is {trip['itinerary_version']}"
-                )
+            async with db.execute(
+                "SELECT item_id, title, status, price_paise, hold_expires_at "
+                "FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
+                (item_id, trip_id),
+            ) as cur:
+                existing_item = await cur.fetchone()
 
-            summary = await get_ledger_summary(db, trip_id)
-            if price_paise > summary["available_paise"]:
-                raise BudgetExceededError(
-                    f"Item price {price_paise} exceeds available {summary['available_paise']}"
+            if existing_item is not None:
+                is_active_hold = (
+                    existing_item["status"] == "HELD"
+                    and existing_item["hold_expires_at"] is not None
+                    and now_dt < datetime.fromisoformat(existing_item["hold_expires_at"])
                 )
+                is_confirmed = existing_item["status"] == "CONFIRMED"
+                if (
+                    (is_active_hold or is_confirmed)
+                    and existing_item["title"] == title
+                    and int(existing_item["price_paise"]) == price_paise
+                ):
+                    idempotent_replay = True
 
-            await db.execute(
-                "INSERT INTO itinerary_items "
-                "(item_id, trip_id, category, title, status, price_paise, cancel_fee_bps, "
-                "start_iso, end_iso, pnr, hold_expires_at, metadata_json) "
-                "VALUES (?, ?, ?, ?, 'HELD', ?, ?, ?, ?, NULL, ?, '{}')",
-                (
-                    item_id,
-                    trip_id,
-                    category,
-                    title,
-                    price_paise,
-                    cancel_fee_bps,
-                    start_iso,
-                    end_iso,
-                    expires_iso,
-                ),
-            )
-            await db.execute(
-                "INSERT INTO ledger_entries "
-                "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                "VALUES (?, ?, ?, 'HOLD', ?, ?, ?)",
-                (trip_id, item_id, idempotency_key, price_paise, f"Hold {title}", now_iso),
-            )
-            await db.execute(
-                "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
-                (trip_id,),
-            )
+            if not idempotent_replay:
+                if trip["itinerary_version"] != expected_version:
+                    raise StaleVersionError(
+                        f"Expected version {expected_version}, current is {trip['itinerary_version']}"
+                    )
+
+                summary = await get_ledger_summary(db, trip_id)
+                if price_paise > summary["available_paise"]:
+                    raise BudgetExceededError(
+                        f"Item price {price_paise} exceeds available {summary['available_paise']}"
+                    )
+
+                await db.execute(
+                    "INSERT INTO itinerary_items "
+                    "(item_id, trip_id, category, title, status, price_paise, cancel_fee_bps, "
+                    "start_iso, end_iso, pnr, hold_expires_at, metadata_json) "
+                    "VALUES (?, ?, ?, ?, 'HELD', ?, ?, ?, ?, NULL, ?, '{}')",
+                    (
+                        item_id,
+                        trip_id,
+                        category,
+                        title,
+                        price_paise,
+                        cancel_fee_bps,
+                        start_iso,
+                        end_iso,
+                        expires_iso,
+                    ),
+                )
+                await db.execute(
+                    "INSERT INTO ledger_entries "
+                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                    "VALUES (?, ?, ?, 'HOLD', ?, ?, ?)",
+                    (trip_id, item_id, idempotency_key, price_paise, f"Hold {title}", now_iso),
+                )
+                await db.execute(
+                    "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
+                    (trip_id,),
+                )
 
     item = await _fetch_item(db, trip_id, item_id)
     trip = await _fetch_trip(db, trip_id)
     summary = await get_ledger_summary(db, trip_id)
-    return {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+    result = {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+    if idempotent_replay:
+        result["idempotent_replay"] = True
+    return result
 
 
 async def commit_hold(
@@ -348,86 +374,93 @@ async def commit_hold(
     now_iso = now_dt.isoformat()
 
     expired_error: HoldExpiredError | None = None
+    idempotent_replay = False
 
     async with begin_immediate(db):
-        already_exists = await _check_idempotency(
-            db,
-            (release_key, debit_key),
-            expected_trip_id=trip_id,
-            expected_item_id=item_id,
-            expected_types=("HOLD_RELEASE", "BOOK_DEBIT"),
-        )
-        if not already_exists:
-            trip = await _fetch_trip(db, trip_id)
-            if trip["itinerary_version"] != expected_version:
-                raise StaleVersionError(
-                    f"Expected version {expected_version}, current is {trip['itinerary_version']}"
-                )
+        trip = await _fetch_trip(db, trip_id)
+        item = await _fetch_item(db, trip_id, item_id)
 
-            item = await _fetch_item(db, trip_id, item_id)
-            if item["status"] != "HELD":
-                raise LedgerError(
-                    f"Cannot commit item {item_id} with status {item['status']}"
-                )
-
-            expires_at = item["hold_expires_at"]
-            if expires_at is None or now_dt >= datetime.fromisoformat(expires_at):
-                await db.execute(
-                    "UPDATE itinerary_items SET status = 'EXPIRED' WHERE item_id = ?",
-                    (item_id,),
-                )
-                await db.execute(
-                    "INSERT INTO ledger_entries "
-                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                    "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
-                    (
-                        trip_id,
-                        item_id,
-                        f"{idempotency_key}:EXPIRED_RELEASE",
-                        item["price_paise"],
-                        f"Expired hold release for {item_id}",
-                        now_iso,
-                    ),
-                )
-                expired_error = HoldExpiredError(
-                    f"Hold for item {item_id} expired at {expires_at}"
-                )
+        if item["status"] == "CONFIRMED":
+            idempotent_replay = True
+        else:
+            already_exists = await _check_idempotency(
+                db,
+                (release_key, debit_key),
+                expected_trip_id=trip_id,
+                expected_item_id=item_id,
+                expected_types=("HOLD_RELEASE", "BOOK_DEBIT"),
+            )
+            if already_exists:
+                idempotent_replay = True
             else:
-                pnr = _mint_pnr(trip_id, item_id, item["category"])
-                await db.execute(
-                    "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ?",
-                    (pnr, item_id),
-                )
-                await db.execute(
-                    "INSERT INTO ledger_entries "
-                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                    "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
-                    (
-                        trip_id,
-                        item_id,
-                        release_key,
-                        item["price_paise"],
-                        f"Release hold for {item_id}",
-                        now_iso,
-                    ),
-                )
-                await db.execute(
-                    "INSERT INTO ledger_entries "
-                    "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                    "VALUES (?, ?, ?, 'BOOK_DEBIT', ?, ?, ?)",
-                    (
-                        trip_id,
-                        item_id,
-                        debit_key,
-                        item["price_paise"],
-                        f"Confirm booking {pnr}",
-                        now_iso,
-                    ),
-                )
-                await db.execute(
-                    "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
-                    (trip_id,),
-                )
+                if trip["itinerary_version"] != expected_version:
+                    raise StaleVersionError(
+                        f"Expected version {expected_version}, current is {trip['itinerary_version']}"
+                    )
+
+                if item["status"] != "HELD":
+                    raise LedgerError(
+                        f"Cannot commit item {item_id} with status {item['status']}"
+                    )
+
+                expires_at = item["hold_expires_at"]
+                if expires_at is None or now_dt >= datetime.fromisoformat(expires_at):
+                    await db.execute(
+                        "UPDATE itinerary_items SET status = 'EXPIRED' WHERE item_id = ?",
+                        (item_id,),
+                    )
+                    await db.execute(
+                        "INSERT INTO ledger_entries "
+                        "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                        "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
+                        (
+                            trip_id,
+                            item_id,
+                            f"{idempotency_key}:EXPIRED_RELEASE",
+                            item["price_paise"],
+                            f"Expired hold release for {item_id}",
+                            now_iso,
+                        ),
+                    )
+                    expired_error = HoldExpiredError(
+                        f"Hold for item {item_id} expired at {expires_at}"
+                    )
+                else:
+                    pnr = _mint_pnr(trip_id, item_id, item["category"])
+                    await db.execute(
+                        "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ?",
+                        (pnr, item_id),
+                    )
+                    await db.execute(
+                        "INSERT INTO ledger_entries "
+                        "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                        "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
+                        (
+                            trip_id,
+                            item_id,
+                            release_key,
+                            item["price_paise"],
+                            f"Release hold for {item_id}",
+                            now_iso,
+                        ),
+                    )
+                    await db.execute(
+                        "INSERT INTO ledger_entries "
+                        "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                        "VALUES (?, ?, ?, 'BOOK_DEBIT', ?, ?, ?)",
+                        (
+                            trip_id,
+                            item_id,
+                            debit_key,
+                            item["price_paise"],
+                            f"Confirm booking {pnr}",
+                            now_iso,
+                        ),
+                    )
+                    await db.execute(
+                        "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
+                        (trip_id,),
+                    )
 
     if expired_error is not None:
         raise expired_error
@@ -435,7 +468,10 @@ async def commit_hold(
     item = await _fetch_item(db, trip_id, item_id)
     trip = await _fetch_trip(db, trip_id)
     summary = await get_ledger_summary(db, trip_id)
-    return {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+    result = {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+    if idempotent_replay:
+        result["idempotent_replay"] = True
+    return result
 
 
 async def cancel_item(
