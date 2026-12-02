@@ -570,3 +570,70 @@ async def test_expanded_destinations_hotels_and_activities(db):
             end_iso="2026-12-11T23:59:00+05:30",
         )
         assert len(act_res.options) == 3
+
+
+@pytest.mark.asyncio
+async def test_expanded_time_windows_and_return_evening_slots(db):
+    """Expanded catalog covers morning, afternoon, and evening slots across modes and return legs."""
+    from backend.catalog import get_buses, get_trains
+
+    for orig, dest in (("BLR", "GOA"), ("GOA", "BLR")):
+        flights = get_flights(dest, origin=orig)
+        trains = get_trains(dest, origin=orig)
+        buses = get_buses(dest, origin=orig)
+        for opts in (flights, trains, buses):
+            morning = [o for o in opts if 8.0 <= o["departure_hour"] < 12.0]
+            afternoon = [o for o in opts if 12.0 <= o["departure_hour"] < 17.0]
+            evening = [o for o in opts if o["departure_hour"] >= 17.0]
+            assert len(morning) >= 3
+            assert len(afternoon) >= 3
+            assert len(evening) >= 3
+            assert all("cancel_fee_bps" in o for o in opts)
+
+    assert len(get_hotels("Goa")) >= 15
+    assert len(get_activities("Goa")) >= 15
+
+    # Search evening return options (Goa -> Bengaluru, >= 17:00) for FLIGHT, TRAIN, BUS
+    await create_trip(db, "trip-eve-ret", "Goa", 15_000_000, "init-eve-ret")
+    await record_rejection_note(
+        db,
+        trip_id="trip-eve-ret",
+        category="FLIGHT",
+        constraint_type="hard_filter",
+        field="departure_hour",
+        operator="gte",
+        value=17.0,
+        raw_quote="evening flights only",
+    )
+    await record_rejection_note(
+        db,
+        trip_id="trip-eve-ret",
+        category="TRAIN",
+        constraint_type="hard_filter",
+        field="departure_hour",
+        operator="gte",
+        value=17.0,
+        raw_quote="evening trains only",
+    )
+    await record_rejection_note(
+        db,
+        trip_id="trip-eve-ret",
+        category="BUS",
+        constraint_type="hard_filter",
+        field="departure_hour",
+        operator="gte",
+        value=17.0,
+        raw_quote="evening buses only",
+    )
+
+    for cat in ("FLIGHT", "TRAIN", "BUS"):
+        res = await search_top_three_options(
+            db,
+            trip_id="trip-eve-ret",
+            category=cat,
+            destination="Bengaluru",
+            origin="Goa",
+            start_iso="2026-12-13T17:00:00+05:30",
+            end_iso="2026-12-13T23:59:00+05:30",
+        )
+        assert len(res.options) == 3

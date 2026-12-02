@@ -86,7 +86,11 @@ def _normalize_place(place: str | None) -> str:
 
 
 def _build_flights_for_route(
-    origin: str, dest: str, base_paise: int, base_mins: int
+    origin: str,
+    dest: str,
+    base_paise: int,
+    base_mins: int,
+    include_extra_slots: bool = False,
 ) -> list[dict[str, Any]]:
     prefix = f"{origin}-{dest}"
     specs = [
@@ -103,6 +107,15 @@ def _build_flights_for_route(
         ("IndiGo", "6E-990", 20.25, base_mins, 0, int(base_paise * 1.30), 250, True, ["Night non-stop", "Stretch seat"]),
         ("Air India", "AI-901", 9.75, base_mins - 5, 0, int(base_paise * 1.45), 0, True, ["Zero cancel fee", "Flexible"]),
     ]
+    if include_extra_slots:
+        specs.extend(
+            [
+                ("Akasa Air", "QP-708", 13.5, base_mins, 0, int(base_paise * 1.06), 1000, False, ["Early afternoon", "Non-stop"]),
+                ("Air India Express", "IX-415", 16.0, base_mins + 10, 0, int(base_paise * 0.98), 1500, False, ["Late afternoon", "Non-stop"]),
+                ("IndiGo", "6E-812", 18.5, base_mins, 0, int(base_paise * 1.16), 500, True, ["Evening prime", "Non-stop"]),
+                ("Air India", "AI-944", 21.75, base_mins, 0, int(base_paise * 1.24), 0, True, ["Late evening", "Zero cancel fee"]),
+            ]
+        )
     flights: list[dict[str, Any]] = []
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
@@ -154,8 +167,8 @@ def _build_flights() -> list[dict[str, Any]]:
     ]
     flights: list[dict[str, Any]] = []
     for origin, dest, base_paise, base_mins in base_routes:
-        flights.extend(_build_flights_for_route(origin, dest, base_paise, base_mins))
-        flights.extend(_build_flights_for_route(dest, origin, base_paise, base_mins))
+        flights.extend(_build_flights_for_route(origin, dest, base_paise, base_mins, include_extra_slots=True))
+        flights.extend(_build_flights_for_route(dest, origin, base_paise, base_mins, include_extra_slots=True))
     return flights
 
 
@@ -272,6 +285,12 @@ def _build_trains_for_route(
         ("Superfast AC 3-Tier", "12779", 14.5, base_mins + 140, 4, int(base_paise * 0.70), 500, True, ["3AC sleeper", "Value rail"]),
         ("Overnight AC 2-Tier", "16595", 21.0, base_mins + 180, 5, int(base_paise * 0.95), 500, True, ["2AC berth", "Overnight"]),
         ("Intercity Chair Car", "12678", 10.25, base_mins + 55, 2, int(base_paise * 0.85), 500, True, ["Morning departure", "Reserved seating"]),
+        ("Jan Shatabdi Express", "12051", 8.75, base_mins + 45, 2, int(base_paise * 0.80), 500, True, ["Morning AC", "Reserved seating"]),
+        ("Sampark Kranti AC", "12649", 11.5, base_mins + 110, 3, int(base_paise * 0.76), 500, True, ["Late morning", "3AC sleeper"]),
+        ("Garib Rath AC 3-Tier", "12215", 13.25, base_mins + 125, 3, int(base_paise * 0.72), 500, True, ["Afternoon budget", "All-AC train"]),
+        ("AC Double Decker", "22625", 16.5, base_mins + 70, 2, int(base_paise * 0.90), 500, True, ["Late afternoon", "Reclining seats"]),
+        ("Tejas AC Express", "22119", 18.25, base_mins + 15, 1, int(base_paise * 1.20), 500, True, ["Evening express", "Onboard catering"]),
+        ("Duronto AC Express", "12223", 19.75, base_mins + 90, 2, int(base_paise * 1.38), 0, True, ["Evening sleeper", "Zero cancel fee"]),
     ]
     trains: list[dict[str, Any]] = []
     for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
@@ -338,6 +357,12 @@ def _build_buses_for_route(
         ("SRS Multi-Axle AC Sleeper", "SRS-318", 22.25, base_mins + 30, 1, int(base_paise * 1.10), 1000, True, ["Multi-axle", "Charging port"]),
         ("Orange Tours Volvo B11R", "ORG-422", 20.0, base_mins + 60, 2, int(base_paise * 1.25), 500, True, ["Single sleeper", "Blanket & water"]),
         ("Zingbus AC Executive", "ZNG-515", 14.0, base_mins + 20, 1, int(base_paise * 0.90), 500, True, ["Afternoon departure", "Live GPS"]),
+        ("KSRTC Airavat Club Class", "KSR-602", 8.5, base_mins + 10, 1, int(base_paise * 0.85), 500, True, ["Morning Volvo", "Semi-sleeper"]),
+        ("NueGo Electric AC Seater", "NGO-618", 10.0, base_mins + 15, 1, int(base_paise * 0.80), 0, True, ["Mid-morning EV", "Zero cancel fee"]),
+        ("Parveen Travels AC Seater", "PRV-640", 11.5, base_mins + 25, 2, int(base_paise * 0.88), 500, True, ["Late morning", "USB charging"]),
+        ("GreenLine AC Semi-Sleeper", "GRN-712", 13.0, base_mins + 35, 2, int(base_paise * 0.82), 500, True, ["Early afternoon", "Push-back seats"]),
+        ("National Travels Volvo AC", "NTL-745", 15.75, base_mins + 20, 1, int(base_paise * 0.95), 500, True, ["Late afternoon", "AC Sleeper"]),
+        ("InterCity Express Volvo", "ICE-805", 18.5, base_mins + 40, 2, int(base_paise * 1.05), 500, True, ["Evening departure", "Clean linen"]),
     ]
     buses: list[dict[str, Any]] = []
     for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
@@ -452,6 +477,9 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
         ("boutique", f"Casa Heritage {label}", 4.5, 1.4, int(base_night * 1.05), 500, ["wifi", "veg_breakfast", "quiet_zone"], ["Local architecture", "Quiet stay"]),
         ("boutique", f"The Banyan Loft {label}", 4.7, 0.8, int(base_night * 1.35), 0, ["wifi", "veg_breakfast", "pool", "free_cancellation"], ["Rooftop pool", "Free cancel"]),
         ("resort", f"Serenity Bay Resort {label}", 4.8, 2.6, int(base_night * 1.85), 500, ["wifi", "veg_breakfast", "pool", "quiet_zone"], ["Garden villas", "Full spa"]),
+        ("budget_hotel", f"Lemon Tree {label} Express", 4.3, 1.5, int(base_night * 0.88), 500, ["wifi", "veg_breakfast", "free_cancellation"], ["Business friendly", "Quick check-in"]),
+        ("boutique", f"Courtyard Villa {label}", 4.4, 2.2, int(base_night * 1.10), 0, ["wifi", "veg_breakfast", "quiet_zone", "free_cancellation"], ["Peaceful courtyard", "Free cancel"]),
+        ("resort", f"Lagoon Retreat {label}", 4.6, 3.1, int(base_night * 1.50), 1000, ["wifi", "veg_breakfast", "quiet_zone"], ["Scenic deck", "Family suites"]),
     ]
     hotels: list[dict[str, Any]] = []
     for idx, (ptype, title, rating, dist, price, fee_bps, amenities, hl) in enumerate(specs, start=1):
@@ -508,6 +536,9 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
         ("culture", 15.0, 120, int(base_paise * 0.65), 0, 4.5, f"{label} Old Quarter Storytelling Tour", ["Local historian", "Free cancel"]),
         ("adventure", 13.0, 180, int(base_paise * 1.25), 500, 4.7, f"{label} E-Bike & Viewpoint Ride", ["Electric bikes", "Helmet included"]),
         ("food", 17.5, 120, int(base_paise * 0.85), 0, 4.6, f"{label} Spice & Chai Tasting Walk", ["Artisan roasters", "Evening"]),
+        ("culture", 10.5, 120, int(base_paise * 0.70), 0, 4.4, f"{label} Museum & Architecture Tour", ["Skip-the-line", "Morning"]),
+        ("relaxation", 15.5, 120, int(base_paise * 1.00), 500, 4.5, f"{label} Riverfront Tea & Boat Cruise", ["Afternoon breeze", "Snacks included"]),
+        ("culture", 18.5, 90, int(base_paise * 0.90), 1000, 4.6, f"{label} Evening Cultural Performance", ["Reserved seats", "Local artists"]),
     ]
     activities: list[dict[str, Any]] = []
     for idx, (atype, start_hr, dur, price, fee_bps, rating, title, hl) in enumerate(specs, start=1):
