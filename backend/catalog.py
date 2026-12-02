@@ -132,16 +132,30 @@ def _build_flights_for_route(
 
 
 def _build_flights() -> list[dict[str, Any]]:
-    """Seed 10 flights per route (BLR-GOA, DEL-JAI, BOM-COK, HYD-COORG)."""
-    routes = [
+    """Seed 10 flights per route across bidirectional Indian city pairs."""
+    base_routes = [
         ("BLR", "GOA", 420_000, 75),
         ("DEL", "JAI", 350_000, 55),
         ("BOM", "COK", 480_000, 110),
         ("HYD", "COORG", 390_000, 80),
+        ("BOM", "GOA", 380_000, 65),
+        ("DEL", "GOA", 560_000, 150),
+        ("HYD", "GOA", 410_000, 80),
+        ("BLR", "JAI", 540_000, 145),
+        ("BOM", "JAI", 450_000, 110),
+        ("BLR", "COK", 360_000, 70),
+        ("DEL", "COK", 620_000, 185),
+        ("BLR", "BOM", 430_000, 100),
+        ("DEL", "BOM", 510_000, 130),
+        ("BLR", "DEL", 550_000, 165),
+        ("HYD", "BLR", 340_000, 70),
+        ("HYD", "DEL", 490_000, 135),
+        ("HYD", "BOM", 390_000, 85),
     ]
     flights: list[dict[str, Any]] = []
-    for origin, dest, base_paise, base_mins in routes:
+    for origin, dest, base_paise, base_mins in base_routes:
         flights.extend(_build_flights_for_route(origin, dest, base_paise, base_mins))
+        flights.extend(_build_flights_for_route(dest, origin, base_paise, base_mins))
     return flights
 
 
@@ -186,6 +200,46 @@ _DEST_LOCALITIES: dict[str, list[tuple[str, str]]] = {
         ("Gonikoppal", "South Coorg"),
         ("Siddapur", "Central"),
     ],
+    "BLR": [
+        ("Indiranagar", "East Bengaluru"),
+        ("Koramangala", "South Bengaluru"),
+        ("MG Road", "Central"),
+        ("Whitefield", "East Bengaluru"),
+        ("Jayanagar", "South Bengaluru"),
+        ("Hebbal", "North Bengaluru"),
+        ("Sadashivanagar", "North Bengaluru"),
+        ("HSR Layout", "South Bengaluru"),
+    ],
+    "BOM": [
+        ("Colaba", "South Mumbai"),
+        ("Bandra", "West Mumbai"),
+        ("Juhu", "West Mumbai"),
+        ("Andheri", "West Mumbai"),
+        ("Lower Parel", "Central"),
+        ("Powai", "Central"),
+        ("Marine Lines", "South Mumbai"),
+        ("Worli", "South Mumbai"),
+    ],
+    "DEL": [
+        ("Connaught Place", "Central"),
+        ("Hauz Khas", "South Delhi"),
+        ("Aerocity", "West Delhi"),
+        ("Karol Bagh", "Central"),
+        ("Chanakyapuri", "Central"),
+        ("Greater Kailash", "South Delhi"),
+        ("Saket", "South Delhi"),
+        ("Civil Lines", "North Delhi"),
+    ],
+    "HYD": [
+        ("Banjara Hills", "Central"),
+        ("Jubilee Hills", "West Hyderabad"),
+        ("HITEC City", "West Hyderabad"),
+        ("Gachibowli", "West Hyderabad"),
+        ("Begumpet", "Central"),
+        ("Secunderabad", "North Hyderabad"),
+        ("Madhapur", "West Hyderabad"),
+        ("Charminar", "Old City"),
+    ],
 }
 
 LOCALITY_TO_ZONE: dict[str, str] = {
@@ -217,6 +271,7 @@ def _build_trains_for_route(
         ("Shatabdi Express", "12007", 7.5, base_mins + 35, 2, int(base_paise * 1.10), 1000, True, ["Breakfast included", "Day train"]),
         ("Superfast AC 3-Tier", "12779", 14.5, base_mins + 140, 4, int(base_paise * 0.70), 500, True, ["3AC sleeper", "Value rail"]),
         ("Overnight AC 2-Tier", "16595", 21.0, base_mins + 180, 5, int(base_paise * 0.95), 500, True, ["2AC berth", "Overnight"]),
+        ("Intercity Chair Car", "12678", 10.25, base_mins + 55, 2, int(base_paise * 0.85), 500, True, ["Morning departure", "Reserved seating"]),
     ]
     trains: list[dict[str, Any]] = []
     for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
@@ -247,15 +302,29 @@ def _build_trains_for_route(
 
 
 def _build_trains() -> list[dict[str, Any]]:
-    routes = [
+    base_routes = [
         ("BLR", "GOA", 140_000, 480),
         ("DEL", "JAI", 110_000, 260),
         ("BOM", "COK", 180_000, 720),
         ("HYD", "COORG", 130_000, 540),
+        ("BOM", "GOA", 125_000, 420),
+        ("DEL", "GOA", 210_000, 960),
+        ("HYD", "GOA", 145_000, 510),
+        ("BLR", "JAI", 195_000, 900),
+        ("BOM", "JAI", 160_000, 660),
+        ("BLR", "COK", 115_000, 450),
+        ("DEL", "COK", 240_000, 1140),
+        ("BLR", "BOM", 155_000, 660),
+        ("DEL", "BOM", 185_000, 780),
+        ("BLR", "DEL", 220_000, 1080),
+        ("HYD", "BLR", 110_000, 420),
+        ("HYD", "DEL", 190_000, 840),
+        ("HYD", "BOM", 135_000, 540),
     ]
     trains: list[dict[str, Any]] = []
-    for origin, dest, base_paise, base_mins in routes:
+    for origin, dest, base_paise, base_mins in base_routes:
         trains.extend(_build_trains_for_route(origin, dest, base_paise, base_mins))
+        trains.extend(_build_trains_for_route(dest, origin, base_paise, base_mins))
     return trains
 
 
@@ -268,6 +337,7 @@ def _build_buses_for_route(
         ("VRL Volvo AC Sleeper", "VRL-210", 21.5, base_mins + 45, 2, int(base_paise * 1.00), 1000, True, ["Volvo 9600", "Lower berth"]),
         ("SRS Multi-Axle AC Sleeper", "SRS-318", 22.25, base_mins + 30, 1, int(base_paise * 1.10), 1000, True, ["Multi-axle", "Charging port"]),
         ("Orange Tours Volvo B11R", "ORG-422", 20.0, base_mins + 60, 2, int(base_paise * 1.25), 500, True, ["Single sleeper", "Blanket & water"]),
+        ("Zingbus AC Executive", "ZNG-515", 14.0, base_mins + 20, 1, int(base_paise * 0.90), 500, True, ["Afternoon departure", "Live GPS"]),
     ]
     buses: list[dict[str, Any]] = []
     for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
@@ -298,15 +368,29 @@ def _build_buses_for_route(
 
 
 def _build_buses() -> list[dict[str, Any]]:
-    routes = [
+    base_routes = [
         ("BLR", "GOA", 110_000, 660),
         ("DEL", "JAI", 80_000, 330),
         ("BOM", "COK", 160_000, 960),
         ("HYD", "COORG", 120_000, 690),
+        ("BOM", "GOA", 105_000, 600),
+        ("DEL", "GOA", 190_000, 1200),
+        ("HYD", "GOA", 125_000, 720),
+        ("BLR", "JAI", 180_000, 1140),
+        ("BOM", "JAI", 145_000, 900),
+        ("BLR", "COK", 100_000, 540),
+        ("DEL", "COK", 220_000, 1380),
+        ("BLR", "BOM", 130_000, 840),
+        ("DEL", "BOM", 170_000, 1080),
+        ("BLR", "DEL", 210_000, 1320),
+        ("HYD", "BLR", 95_000, 540),
+        ("HYD", "DEL", 175_000, 1080),
+        ("HYD", "BOM", 115_000, 720),
     ]
     buses: list[dict[str, Any]] = []
-    for origin, dest, base_paise, base_mins in routes:
+    for origin, dest, base_paise, base_mins in base_routes:
         buses.extend(_build_buses_for_route(origin, dest, base_paise, base_mins))
+        buses.extend(_build_buses_for_route(dest, origin, base_paise, base_mins))
     return buses
 
 
@@ -315,6 +399,7 @@ def _build_transfers_for_dest(code: str, label: str, base_paise: int) -> list[di
         ("shared_shuttle", 45, int(base_paise * 0.45), 0, 4.2, f"{label} Shared Airport Shuttle", ["Fixed schedule", "Free cancel"]),
         ("sedan", 35, base_paise, 500, 4.6, f"{label} AC Sedan Cab", ["Door-to-door", "4 seats"]),
         ("suv", 35, int(base_paise * 1.55), 500, 4.8, f"{label} Private SUV Transfer", ["6 seats + luggage", "Meet & greet"]),
+        ("sedan", 30, int(base_paise * 0.90), 0, 4.5, f"{label} Station & Airport Sedan", ["Free cancel", "AC Sedan"]),
     ]
     transfers: list[dict[str, Any]] = []
     for idx, (ttype, dur, price, fee_bps, rating, title, hl) in enumerate(specs, start=1):
@@ -342,6 +427,10 @@ def _build_transfers() -> list[dict[str, Any]]:
         ("JAI", "Jaipur", 70_000),
         ("COK", "Kochi", 85_000),
         ("COORG", "Coorg", 110_000),
+        ("BLR", "Bengaluru", 90_000),
+        ("BOM", "Mumbai", 95_000),
+        ("DEL", "Delhi", 85_000),
+        ("HYD", "Hyderabad", 80_000),
     ]
     transfers: list[dict[str, Any]] = []
     for code, label, base_paise in dests:
@@ -359,6 +448,10 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
         ("boutique", f"Saffron Courtyard {label}", 4.5, 0.6, int(base_night * 1.25), 0, ["wifi", "veg_breakfast", "pool", "free_cancellation"], ["Walkable center", "Zero cancel fee"]),
         ("resort", f"Palm Grove Resort {label}", 4.8, 3.5, int(base_night * 1.65), 500, ["wifi", "veg_breakfast", "pool", "quiet_zone"], ["Pool & spa", "Quiet retreat"]),
         ("resort", f"Grand Imperial {label}", 4.9, 2.0, int(base_night * 2.10), 0, ["wifi", "veg_breakfast", "pool", "quiet_zone", "free_cancellation"], ["Luxury resort", "Top rated"]),
+        ("hostel", f"goSTOPS {label} Central", 4.2, 1.0, int(base_night * 0.38), 500, ["wifi", "veg_breakfast"], ["Private pods", "Cafe lounge"]),
+        ("boutique", f"Casa Heritage {label}", 4.5, 1.4, int(base_night * 1.05), 500, ["wifi", "veg_breakfast", "quiet_zone"], ["Local architecture", "Quiet stay"]),
+        ("boutique", f"The Banyan Loft {label}", 4.7, 0.8, int(base_night * 1.35), 0, ["wifi", "veg_breakfast", "pool", "free_cancellation"], ["Rooftop pool", "Free cancel"]),
+        ("resort", f"Serenity Bay Resort {label}", 4.8, 2.6, int(base_night * 1.85), 500, ["wifi", "veg_breakfast", "pool", "quiet_zone"], ["Garden villas", "Full spa"]),
     ]
     hotels: list[dict[str, Any]] = []
     for idx, (ptype, title, rating, dist, price, fee_bps, amenities, hl) in enumerate(specs, start=1):
@@ -384,12 +477,16 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
 
 
 def _build_hotels() -> list[dict[str, Any]]:
-    """Seed 8 hotels per destination (GOA, JAI, COK, COORG)."""
+    """Seed 12 hotels per destination across 8 major Indian cities."""
     dests = [
         ("GOA", "Goa", 300_000),
         ("JAI", "Jaipur", 260_000),
         ("COK", "Kochi", 280_000),
         ("COORG", "Coorg", 320_000),
+        ("BLR", "Bengaluru", 310_000),
+        ("BOM", "Mumbai", 360_000),
+        ("DEL", "Delhi", 330_000),
+        ("HYD", "Hyderabad", 290_000),
     ]
     hotels: list[dict[str, Any]] = []
     for code, label, base_night in dests:
@@ -407,6 +504,10 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
         ("adventure", 10.0, 210, int(base_paise * 1.45), 1000, 4.8, f"{label} Private Scenic Tour", ["Private guide", "Top rated"]),
         ("food", 19.0, 120, int(base_paise * 1.10), 500, 4.7, f"{label} Chef's Tasting Dinner", ["Curated menu", "Evening"]),
         ("relaxation", 7.0, 90, int(base_paise * 0.45), 0, 4.2, f"{label} Sunrise Yoga Session", ["Early morning", "All levels"]),
+        ("nightlife", 20.5, 150, int(base_paise * 0.95), 500, 4.6, f"{label} Nightlife & Live Music Hop", ["Curated venues", "Priority entry"]),
+        ("culture", 15.0, 120, int(base_paise * 0.65), 0, 4.5, f"{label} Old Quarter Storytelling Tour", ["Local historian", "Free cancel"]),
+        ("adventure", 13.0, 180, int(base_paise * 1.25), 500, 4.7, f"{label} E-Bike & Viewpoint Ride", ["Electric bikes", "Helmet included"]),
+        ("food", 17.5, 120, int(base_paise * 0.85), 0, 4.6, f"{label} Spice & Chai Tasting Walk", ["Artisan roasters", "Evening"]),
     ]
     activities: list[dict[str, Any]] = []
     for idx, (atype, start_hr, dur, price, fee_bps, rating, title, hl) in enumerate(specs, start=1):
@@ -432,12 +533,16 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
 
 
 def _build_activities() -> list[dict[str, Any]]:
-    """Seed 8 activities per destination (GOA, JAI, COK, COORG)."""
+    """Seed 12 activities per destination across 8 major Indian cities."""
     dests = [
         ("GOA", "Goa", 120_000),
         ("JAI", "Jaipur", 100_000),
         ("COK", "Kochi", 110_000),
         ("COORG", "Coorg", 130_000),
+        ("BLR", "Bengaluru", 115_000),
+        ("BOM", "Mumbai", 135_000),
+        ("DEL", "Delhi", 110_000),
+        ("HYD", "Hyderabad", 105_000),
     ]
     activities: list[dict[str, Any]] = []
     for code, label, base_paise in dests:

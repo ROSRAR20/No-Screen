@@ -524,3 +524,49 @@ async def test_search_auto_uses_recorded_trip_traveler_count(db):
     assert len(res.options) == 3
     for opt in res.options:
         assert opt.total_price_paise == flights_by_id[opt.option_id]["price_paise"] * 3
+
+
+@pytest.mark.asyncio
+async def test_return_leg_bidirectional_transport_options(db):
+    """Return-leg searches (Goa -> Bengaluru) return 3 options across FLIGHT, TRAIN, and BUS."""
+    await create_trip(db, "trip-ret", "Goa", 10_000_000, "init-ret")
+
+    for cat in ("FLIGHT", "TRAIN", "BUS"):
+        res = await search_top_three_options(
+            db,
+            trip_id="trip-ret",
+            category=cat,
+            destination="Bengaluru",
+            origin="Goa",
+            start_iso="2026-12-13T00:00:00+05:30",
+            end_iso="2026-12-13T23:59:00+05:30",
+        )
+        assert len(res.options) == 3
+
+
+@pytest.mark.asyncio
+async def test_expanded_destinations_hotels_and_activities(db):
+    """Expanded destinations (Mumbai, Jaipur, Kochi) return 3+ HOTEL and ACTIVITY options."""
+    await create_trip(db, "trip-exp-cities", "Mumbai", 10_000_000, "init-exp-cities")
+
+    for city in ("Mumbai", "Jaipur", "Kochi"):
+        htl_res = await search_top_three_options(
+            db,
+            trip_id="trip-exp-cities",
+            category="HOTEL",
+            destination=city,
+            start_iso="2026-12-10T14:00:00+05:30",
+            end_iso="2026-12-12T11:00:00+05:30",
+            nights=2,
+        )
+        assert len(htl_res.options) == 3
+
+        act_res = await search_top_three_options(
+            db,
+            trip_id="trip-exp-cities",
+            category="ACTIVITY",
+            destination=city,
+            start_iso="2026-12-11T00:00:00+05:30",
+            end_iso="2026-12-11T23:59:00+05:30",
+        )
+        assert len(act_res.options) == 3
