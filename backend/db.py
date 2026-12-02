@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+import weakref
 
 import aiosqlite
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+_DB_LOCKS: weakref.WeakKeyDictionary[aiosqlite.Connection, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_tx_lock(db: aiosqlite.Connection) -> asyncio.Lock:
+    lock = _DB_LOCKS.get(db)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DB_LOCKS[db] = lock
+    return lock
 
 
 async def get_connection(db_path: str | Path) -> aiosqlite.Connection:
@@ -17,6 +28,7 @@ async def get_connection(db_path: str | Path) -> aiosqlite.Connection:
     db.row_factory = aiosqlite.Row
     await db.execute("PRAGMA journal_mode=WAL;")
     await db.execute("PRAGMA foreign_keys=ON;")
+    await db.execute("PRAGMA busy_timeout = 5000;")
     return db
 
 
@@ -60,12 +72,13 @@ async def reset_demo_data(db: aiosqlite.Connection) -> dict[str, Any]:
 
 @asynccontextmanager
 async def begin_immediate(db: aiosqlite.Connection) -> AsyncIterator[None]:
-    """Execute a block inside an explicit BEGIN IMMEDIATE transaction."""
-    await db.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-    except Exception:
-        await db.rollback()
-        raise
-    else:
-        await db.commit()
+    """Execute a block inside a serialized BEGIN IMMEDIATE transaction."""
+    async with _get_tx_lock(db):
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            await db.rollback()
+            raise
+        else:
+            await db.commit()

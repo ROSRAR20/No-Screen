@@ -535,3 +535,36 @@ async def test_commit_hold_returns_cancellation_policy_text(db):
     )
     c5 = await mcp_commit_hold(ctx, "trip-pol", "pol-500", "commit-pol-500", expected_version=4)
     assert c5["cancellation_policy_text"] == "5% cancellation fee"
+
+
+def test_mcp_server_instructions_present():
+    """MCPServer exposes non-empty server instructions referencing core booking tools."""
+    from backend.mcp_server import mcp
+
+    assert isinstance(mcp.instructions, str) and mcp.instructions.strip()
+    assert "create_trip" in mcp.instructions
+    assert "commit_hold" in mcp.instructions
+
+
+@pytest.mark.asyncio
+async def test_concurrent_begin_immediate_serialized(db):
+    """Concurrent begin_immediate transactions on a shared connection serialize without collision."""
+    import asyncio
+    from backend.db import begin_immediate
+
+    async def _write_trip(tid: str, delay: float) -> None:
+        async with begin_immediate(db):
+            await asyncio.sleep(delay)
+            await db.execute(
+                "INSERT INTO trips (trip_id, destination, budget_paise, itinerary_version, created_at) "
+                "VALUES (?, 'Goa', 1000000, 1, '2026-12-01T00:00:00+00:00')",
+                (tid,),
+            )
+
+    await asyncio.gather(_write_trip("trip-conc-1", 0.05), _write_trip("trip-conc-2", 0.05))
+
+    async with db.execute(
+        "SELECT trip_id FROM trips WHERE trip_id IN ('trip-conc-1', 'trip-conc-2') ORDER BY trip_id"
+    ) as cur:
+        rows = [r["trip_id"] for r in await cur.fetchall()]
+    assert rows == ["trip-conc-1", "trip-conc-2"]

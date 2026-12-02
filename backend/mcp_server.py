@@ -79,6 +79,18 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
 mcp = MCPServer(
     name="hear-it-pick-it-book-it",
     lifespan=app_lifespan,
+    instructions=(
+        "Hear It, Pick It, Book It voice-first travel booking workflow:\n"
+        "- Always generate a unique trip_id per new trip (never reuse example IDs).\n"
+        "- Follow the required sequence: create_trip -> add_travelers -> "
+        "search_top_three_options -> hold_option -> commit_hold.\n"
+        "- All monetary amounts are exact integer paise (1 INR = 100 paise).\n"
+        "- Always surface cancellation_policy_text to the user before or upon confirming any booking.\n"
+        "- For round trips, search and book the return leg (destination -> origin on end_date) "
+        "before prepare_confirmation_email -> send_confirmation_email.\n"
+        "- For modifications, always call preview_itinerary_change first and pass its "
+        "preview_hash to apply_itinerary_change."
+    ),
 )
 
 
