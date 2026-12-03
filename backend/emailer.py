@@ -472,7 +472,7 @@ async def send_confirmation_email(
             replay_status = "DRY_RUN"
         else:
             replay_status = "LIVE_SENT"
-        return {
+        replay_payload = {
             **existing_dict,
             "subject": subject,
             "text_body": text_body,
@@ -482,6 +482,13 @@ async def send_confirmation_email(
             "delivery_status": replay_status,
             "smtp_error": None,
         }
+        if is_mocked_sent:
+            replay_payload["rendered_receipt"] = text_body
+            replay_payload["ics_calendar"] = ics_content
+            replay_payload["notice"] = (
+                "SMTP port 587 blocked by cloud host; full receipt delivered in-session."
+            )
+        return replay_payload
 
     gmail_addr = os.getenv("GMAIL_ADDRESS", "").strip()
     gmail_pass = os.getenv("GMAIL_APP_PASSWORD", "").strip()
@@ -591,7 +598,7 @@ async def send_confirmation_email(
     ) as cur:
         persisted = dict(await cur.fetchone())
 
-    return {
+    result_payload: dict[str, Any] = {
         **persisted,
         "subject": subject,
         "text_body": text_body,
@@ -601,3 +608,10 @@ async def send_confirmation_email(
         "delivery_status": delivery_status,
         "smtp_error": smtp_error_str,
     }
+    if delivery_status == "MOCKED_SENT":
+        result_payload["rendered_receipt"] = text_body
+        result_payload["ics_calendar"] = ics_content
+        result_payload["notice"] = (
+            "SMTP port 587 blocked by cloud host; full receipt delivered in-session."
+        )
+    return result_payload

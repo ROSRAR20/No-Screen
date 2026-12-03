@@ -86,6 +86,8 @@ mcp = MCPServer(
     instructions=(
         "Hear It, Pick It, Book It voice-first travel booking workflow:\n"
         "- Always generate a unique trip_id per new trip (never reuse example IDs).\n"
+        "- Mandatory Rule: Before searching for outbound transport (FLIGHT, TRAIN, BUS), you MUST explicitly "
+        "ask the user whether they want to depart on the trip start date (morning/afternoon/evening) or the evening before.\n"
         "- Follow the required sequence: create_trip -> add_travelers -> "
         "search_top_three_options -> hold_option -> commit_hold.\n"
         "- All monetary amounts are exact integer paise (1 INR = 100 paise).\n"
@@ -96,6 +98,31 @@ mcp = MCPServer(
         "preview_hash to apply_itinerary_change."
     ),
 )
+
+
+def _format_whole_rupees_str(paise: int) -> str:
+    """Format integer paise as an integer rupee string with zero decimal fractions."""
+    p = int(paise)
+    sign = "-" if p < 0 else ""
+    whole = abs(p) // 100 if (abs(p) % 100 == 0) else int(round(abs(p) / 100.0))
+    return f"{sign}₹{whole:,}"
+
+
+def _sanitize_rupee_fields(obj: Any) -> Any:
+    """Recursively ensure *_rupees fields paired with *_paise fields contain whole-rupee strings."""
+    if isinstance(obj, list):
+        return [_sanitize_rupee_fields(item) for item in obj]
+    if not isinstance(obj, dict):
+        return obj
+    cleaned: dict[str, Any] = {}
+    for k, v in obj.items():
+        cleaned[k] = _sanitize_rupee_fields(v)
+    for k, v in list(cleaned.items()):
+        if k.endswith("_paise") and isinstance(v, int):
+            rkey = f"{k[:-6]}_rupees"
+            if rkey in cleaned or k in ("price_paise", "total_price_paise", "available_paise"):
+                cleaned[rkey] = _format_whole_rupees_str(v)
+    return cleaned
 
 
 def _get_db(ctx: Context) -> aiosqlite.Connection:
@@ -156,7 +183,9 @@ async def create_trip(
     Always supply a fresh unique trip_id for every new trip. Returns the persisted trip record, itinerary_version (starting at 1), and initial ledger summary.
     """
     try:
-        return await _create_trip(_get_db(ctx), trip_id, destination, budget_paise, idempotency_key)
+        return _sanitize_rupee_fields(
+            await _create_trip(_get_db(ctx), trip_id, destination, budget_paise, idempotency_key)
+        )
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -181,6 +210,7 @@ async def search_top_three_options(
 ) -> dict[str, Any]:
     """Search the catalog and return at most 3 ranked Rule-of-Three options (best_value, balanced, convenience).
 
+    Precondition: departure_date (in start_iso/end_iso) must match the user's explicit preference (depart on trip start date with morning/afternoon/evening timing vs. the evening before), never assumed.
     Automatically filters out options exceeding available_paise, honors saved rejection_notes, and prevents overlapping activities.
     Always speak the departure date and the exact arrival airport (e.g. Dabolim GOI vs Mopa GOX) when presenting flight choices.
     """
@@ -217,7 +247,7 @@ async def search_top_three_options(
                     opt["arrival_airport"] = flight_item["arrival_airport"]
                     opt["airport_code"] = flight_item["airport_code"]
                     opt["display_name"] = flight_item["display_name"]
-        return payload
+        return _sanitize_rupee_fields(payload)
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -338,7 +368,7 @@ async def hold_option(
                 res["arrival_airport"] = flight_item["arrival_airport"]
                 res["airport_code"] = flight_item["airport_code"]
                 res["display_name"] = flight_item["display_name"]
-        return res
+        return _sanitize_rupee_fields(res)
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -376,7 +406,7 @@ async def commit_hold(
             if fee_bps == 0
             else f"{fee_bps / 100:g}% cancellation fee"
         )
-        return res
+        return _sanitize_rupee_fields(res)
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -412,7 +442,7 @@ async def preview_itinerary_change(
             new_price_paise=new_price_paise,
             change_fee_bps=change_fee_bps,
         )
-        return result.model_dump()
+        return _sanitize_rupee_fields(result.model_dump())
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -443,18 +473,20 @@ async def apply_itinerary_change(
     Verifies preview_hash and expected_version, posts immutable MODIFY_DEBIT/MODIFY_REFUND and CANCEL_FEE ledger entries, and returns the updated item and ledger summary.
     """
     try:
-        return await _apply_itinerary_change(
-            _get_db(ctx),
-            trip_id=trip_id,
-            item_id=item_id,
-            preview_hash=preview_hash,
-            idempotency_key=idempotency_key,
-            expected_version=expected_version,
-            new_start_iso=new_start_iso,
-            new_end_iso=new_end_iso,
-            new_price_paise=new_price_paise,
-            new_title=new_title,
-            change_fee_bps=change_fee_bps,
+        return _sanitize_rupee_fields(
+            await _apply_itinerary_change(
+                _get_db(ctx),
+                trip_id=trip_id,
+                item_id=item_id,
+                preview_hash=preview_hash,
+                idempotency_key=idempotency_key,
+                expected_version=expected_version,
+                new_start_iso=new_start_iso,
+                new_end_iso=new_end_iso,
+                new_price_paise=new_price_paise,
+                new_title=new_title,
+                change_fee_bps=change_fee_bps,
+            )
         )
     except Exception as exc:
         _raise_tool_error(exc)
@@ -480,12 +512,14 @@ async def cancel_itinerary_item(
     Returns the cancelled item and updated ledger summary showing net_committed_paise, total_fees_paise, and available_paise.
     """
     try:
-        return await _cancel_item(
-            _get_db(ctx),
-            trip_id=trip_id,
-            item_id=item_id,
-            idempotency_key=idempotency_key,
-            expected_version=expected_version,
+        return _sanitize_rupee_fields(
+            await _cancel_item(
+                _get_db(ctx),
+                trip_id=trip_id,
+                item_id=item_id,
+                idempotency_key=idempotency_key,
+                expected_version=expected_version,
+            )
         )
     except Exception as exc:
         _raise_tool_error(exc)
@@ -503,7 +537,7 @@ async def get_itinerary_and_ledger(
 ) -> dict[str, Any]:
     """Read back the authoritative itinerary items, computed ledger summary, active rejection notes, and itinerary_version."""
     try:
-        return await _get_itinerary_and_ledger(_get_db(ctx), trip_id=trip_id)
+        return _sanitize_rupee_fields(await _get_itinerary_and_ledger(_get_db(ctx), trip_id=trip_id))
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -631,7 +665,7 @@ async def compute_group_split(
             trip_id=trip_id,
             redistribute_cap_overflow=redistribute_cap_overflow,
         )
-        return result.model_dump()
+        return _sanitize_rupee_fields(result.model_dump())
     except Exception as exc:
         _raise_tool_error(exc)
 

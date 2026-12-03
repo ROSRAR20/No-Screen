@@ -131,6 +131,11 @@ def format_flight_date_fields(iso_str: str, dep_hour: float | None = None) -> di
     }
 
 
+def _whole_rupee_paise(paise: float | int) -> int:
+    """Return an exact whole-rupee integer in paise (strictly divisible by 100)."""
+    return int(round(float(paise) / 100.0)) * 100
+
+
 def _build_flights_for_route(
     origin: str,
     dest: str,
@@ -194,7 +199,7 @@ def _build_flights_for_route(
                 "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
                 "stops": stops,
-                "price_paise": price,
+                "price_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
                 "refundable": refl,
                 "title": f"{airline} {fnum} ({hh:02d}:{mm:02d})",
@@ -372,7 +377,7 @@ def _build_trains_for_route(
                 "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
                 "stops": stops,
-                "price_paise": price,
+                "price_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
                 "refundable": refl,
                 "title": f"{name} {num} ({hh:02d}:{mm:02d})",
@@ -444,7 +449,7 @@ def _build_buses_for_route(
                 "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
                 "stops": stops,
-                "price_paise": price,
+                "price_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
                 "refundable": refl,
                 "title": f"{name} ({hh:02d}:{mm:02d})",
@@ -497,7 +502,7 @@ def _build_transfers_for_dest(code: str, label: str, base_paise: int) -> list[di
                 "destination": code,
                 "transfer_type": ttype,
                 "duration_mins": dur,
-                "price_paise": price,
+                "price_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
                 "rating": rating,
                 "locality": "Central",
@@ -556,7 +561,7 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
                 "zone": zone,
                 "rating": rating,
                 "distance_to_center_km": dist,
-                "price_per_night_paise": price,
+                "price_per_night_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
                 "amenities": amenities,
                 "title": title,
@@ -615,7 +620,7 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
                 "zone": zone,
                 "start_hour": start_hr,
                 "duration_mins": dur,
-                "price_paise": price,
+                "price_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
                 "rating": rating,
                 "title": title,
