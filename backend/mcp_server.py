@@ -19,6 +19,7 @@ from pydantic import Field
 from backend.catalog import (
     find_catalog_flight,
     format_flight_date_fields,
+    get_activities,
     normalize_category,
 )
 from backend.db import init_db, reset_demo_data as _reset_demo_data
@@ -228,7 +229,8 @@ async def search_top_three_options(
             prefer_nonstop=prefer_nonstop,
         )
         payload = result.model_dump()
-        if normalize_category(category) == "FLIGHT":
+        cat_norm = normalize_category(category)
+        if cat_norm == "FLIGHT":
             for opt in payload.get("options", []):
                 flight_item = find_catalog_flight(
                     option_id=opt.get("option_id"),
@@ -237,16 +239,34 @@ async def search_top_three_options(
                     origin=origin,
                 )
                 dep_hr = flight_item.get("departure_hour") if flight_item else None
-                date_fields = format_flight_date_fields(start_iso, dep_hour=dep_hr)
+                dur_mins = flight_item.get("duration_mins") if flight_item else None
+                date_fields = format_flight_date_fields(
+                    start_iso,
+                    dep_hour=dep_hr,
+                    duration_mins=dur_mins,
+                )
                 opt["departure_date"] = date_fields["departure_date"]
                 opt["departure_date_str"] = date_fields["departure_date_str"]
                 opt["departure_time"] = date_fields["departure_time"]
+                if "arrival_time" in date_fields:
+                    opt["arrival_time"] = date_fields["arrival_time"]
                 if flight_item:
                     opt["origin_airport"] = flight_item["origin_airport"]
                     opt["destination_airport"] = flight_item["destination_airport"]
                     opt["arrival_airport"] = flight_item["arrival_airport"]
                     opt["airport_code"] = flight_item["airport_code"]
+                    opt["arrival_airport_code"] = flight_item["arrival_airport_code"]
+                    opt["arrival_airport_name"] = flight_item["arrival_airport_name"]
                     opt["display_name"] = flight_item["display_name"]
+        elif cat_norm == "ACTIVITY":
+            acts_by_id = {a["option_id"]: a for a in get_activities(destination)}
+            for opt in payload.get("options", []):
+                act = acts_by_id.get(opt.get("option_id"))
+                if act:
+                    opt["category"] = "ACTIVITY"
+                    opt["start_time"] = act["start_time"]
+                    opt["end_time"] = act["end_time"]
+                    opt["duration_mins"] = act["duration_mins"]
         return _sanitize_rupee_fields(payload)
     except Exception as exc:
         _raise_tool_error(exc)
@@ -350,6 +370,7 @@ async def hold_option(
         res["departure_date"] = date_fields["departure_date"]
         res["departure_time"] = date_fields["departure_time"]
         res["departure_date_str"] = date_fields["departure_date_str"]
+        res["arrival_time"] = format_flight_date_fields(res["item"]["end_iso"])["departure_time_iso"]
         if cat == "FLIGHT":
             async with db.execute(
                 "SELECT destination FROM trips WHERE trip_id = ?",
@@ -367,6 +388,8 @@ async def hold_option(
                 res["destination_airport"] = flight_item["destination_airport"]
                 res["arrival_airport"] = flight_item["arrival_airport"]
                 res["airport_code"] = flight_item["airport_code"]
+                res["arrival_airport_code"] = flight_item["arrival_airport_code"]
+                res["arrival_airport_name"] = flight_item["arrival_airport_name"]
                 res["display_name"] = flight_item["display_name"]
         return _sanitize_rupee_fields(res)
     except Exception as exc:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -86,24 +86,24 @@ def _normalize_place(place: str | None) -> str:
     return raw.upper()
 
 
-_AIRPORT_INFO: dict[str, tuple[str, str, str]] = {
-    "BLR": ("BLR", "BLR (Kempegowda)", "Kempegowda (BLR)"),
-    "BOM": ("BOM", "BOM (Chhatrapati Shivaji)", "Chhatrapati Shivaji (BOM)"),
-    "DEL": ("DEL", "DEL (Indira Gandhi Intl)", "Indira Gandhi Intl (DEL)"),
-    "HYD": ("HYD", "HYD (Rajiv Gandhi Intl)", "Rajiv Gandhi Intl (HYD)"),
-    "COK": ("COK", "COK (Cochin Intl)", "Cochin Intl (COK)"),
-    "JAI": ("JAI", "JAI (Jaipur Intl)", "Jaipur Intl (JAI)"),
-    "COORG": ("MYQ", "MYQ (Mysuru - Coorg Gateway)", "Mysuru (MYQ, Coorg Gateway)"),
+_AIRPORT_INFO: dict[str, tuple[str, str, str, str]] = {
+    "BLR": ("BLR", "BLR (Kempegowda)", "Kempegowda (BLR)", "Kempegowda International Airport"),
+    "BOM": ("BOM", "BOM (Chhatrapati Shivaji)", "Chhatrapati Shivaji (BOM)", "Chhatrapati Shivaji Maharaj International Airport"),
+    "DEL": ("DEL", "DEL (Indira Gandhi Intl)", "Indira Gandhi Intl (DEL)", "Indira Gandhi International Airport"),
+    "HYD": ("HYD", "HYD (Rajiv Gandhi Intl)", "Rajiv Gandhi Intl (HYD)", "Rajiv Gandhi International Airport"),
+    "COK": ("COK", "COK (Cochin Intl)", "Cochin Intl (COK)", "Cochin International Airport"),
+    "JAI": ("JAI", "JAI (Jaipur Intl)", "Jaipur Intl (JAI)", "Jaipur International Airport"),
+    "COORG": ("MYQ", "MYQ (Mysuru - Coorg Gateway)", "Mysuru (MYQ, Coorg Gateway)", "Mysuru Airport - Coorg Gateway"),
 }
 
-_GOA_AIRPORTS: tuple[tuple[str, str, str], tuple[str, str, str]] = (
-    ("GOI", "GOI (Dabolim - South Goa)", "Dabolim (GOI, South Goa)"),
-    ("GOX", "GOX (Mopa - North Goa)", "Mopa (GOX, North Goa)"),
+_GOA_AIRPORTS: tuple[tuple[str, str, str, str], tuple[str, str, str, str]] = (
+    ("GOI", "GOI (Dabolim - South Goa)", "Dabolim (GOI, South Goa)", "Dabolim Airport - South Goa"),
+    ("GOX", "GOX (Mopa - North Goa)", "Mopa (GOX, North Goa)", "Mopa Airport - North Goa"),
 )
 
 
-def _airport_for_city(city_code: str, variant_idx: int) -> tuple[str, str, str]:
-    """Return (airport_code, catalog_airport_label, arrival_display_label) for a city code."""
+def _airport_for_city(city_code: str, variant_idx: int) -> tuple[str, str, str, str]:
+    """Return (airport_code, catalog_airport_label, arrival_display_label, arrival_airport_name) for a city code."""
     code_up = city_code.strip().upper()
     if code_up == "GOA":
         return _GOA_AIRPORTS[0] if (variant_idx % 2 == 1) else _GOA_AIRPORTS[1]
@@ -111,24 +111,40 @@ def _airport_for_city(city_code: str, variant_idx: int) -> tuple[str, str, str]:
         return _AIRPORT_INFO[code_up]
     short_code = re.sub(r"[^A-Z]", "", code_up)[:3] or "IND"
     city_label = code_up.title()
-    return (short_code, f"{short_code} ({city_label} Airport)", f"{city_label} ({short_code})")
+    return (
+        short_code,
+        f"{short_code} ({city_label} Airport)",
+        f"{city_label} ({short_code})",
+        f"{city_label} Airport",
+    )
 
 
-def format_flight_date_fields(iso_str: str, dep_hour: float | None = None) -> dict[str, str]:
-    """Format departure_date, departure_date_str, and 12-hour departure_time from an ISO string."""
+def format_flight_date_fields(
+    iso_str: str,
+    dep_hour: float | None = None,
+    duration_mins: int | None = None,
+) -> dict[str, str]:
+    """Format departure_date, 12h departure_time, and ISO-8601 departure/arrival timestamps."""
     dt = datetime.fromisoformat(iso_str)
     if dep_hour is not None:
         total_mins = int(round(float(dep_hour) * 60)) % (24 * 60)
         hh24, mm = divmod(total_mins, 60)
+        dep_dt = dt.replace(hour=hh24, minute=mm, second=0, microsecond=0)
     else:
         hh24, mm = dt.hour, dt.minute
+        dep_dt = dt.replace(second=0, microsecond=0)
     period = "AM" if hh24 < 12 else "PM"
     hh12 = hh24 % 12 or 12
-    return {
+    result = {
         "departure_date": f"{dt.strftime('%b')} {dt.day}, {dt.year}",
         "departure_date_str": f"{dt.strftime('%A')}, {dt.strftime('%b')} {dt.day}, {dt.year}",
         "departure_time": f"{hh12}:{mm:02d} {period}",
+        "departure_time_iso": dep_dt.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    if duration_mins is not None:
+        arr_dt = dep_dt + timedelta(minutes=int(duration_mins))
+        result["arrival_time"] = arr_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    return result
 
 
 def _whole_rupee_paise(paise: float | int) -> int:
@@ -168,23 +184,30 @@ def _build_flights_for_route(
             ]
         )
     flights: list[dict[str, Any]] = []
-    default_date_info = format_flight_date_fields("2026-12-12T00:00:00+05:30")
+    default_date_info = format_flight_date_fields("2026-12-13T00:00:00+05:30")
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
         arr_total = dep_hr + (dur / 60.0)
-        _, origin_airport_label, _ = _airport_for_city(origin, idx)
-        dest_airport_code, dest_airport_label, dest_arrival_display = _airport_for_city(dest, idx)
+        _, origin_airport_label, _, _ = _airport_for_city(origin, idx)
+        dest_airport_code, dest_airport_label, dest_arrival_display, dest_airport_name = _airport_for_city(dest, idx)
         display_name = f"{airline} {fnum} to {dest_arrival_display}"
-        time_info = format_flight_date_fields("2026-12-12T00:00:00+05:30", dep_hour=dep_hr)
+        time_info = format_flight_date_fields(
+            "2026-12-13T00:00:00+05:30",
+            dep_hour=dep_hr,
+            duration_mins=dur,
+        )
         flight_meta = {
             "origin_airport": origin_airport_label,
             "destination_airport": dest_airport_label,
             "arrival_airport": dest_arrival_display,
             "airport_code": dest_airport_code,
+            "arrival_airport_code": dest_airport_code,
+            "arrival_airport_name": dest_airport_name,
             "display_name": display_name,
             "departure_date_str": default_date_info["departure_date_str"],
-            "departure_time": time_info["departure_time"],
+            "departure_time": time_info["departure_time_iso"],
+            "arrival_time": time_info["arrival_time"],
         }
         flights.append(
             {
@@ -610,6 +633,10 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
     activities: list[dict[str, Any]] = []
     for idx, (atype, start_hr, dur, price, fee_bps, rating, title, hl) in enumerate(specs, start=1):
         loc, zone = _locality_and_zone_for(code, label, idx - 1)
+        start_total_mins = int(round(start_hr * 60)) % (24 * 60)
+        end_total_mins = (start_total_mins + dur) % (24 * 60)
+        s_hh, s_mm = divmod(start_total_mins, 60)
+        e_hh, e_mm = divmod(end_total_mins, 60)
         activities.append(
             {
                 "option_id": f"ACT-{code}-{idx:02d}",
@@ -619,6 +646,8 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
                 "locality": loc,
                 "zone": zone,
                 "start_hour": start_hr,
+                "start_time": f"{s_hh:02d}:{s_mm:02d}:00",
+                "end_time": f"{e_hh:02d}:{e_mm:02d}:00",
                 "duration_mins": dur,
                 "price_paise": _whole_rupee_paise(price),
                 "cancel_fee_bps": fee_bps,
