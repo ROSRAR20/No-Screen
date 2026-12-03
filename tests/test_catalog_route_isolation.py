@@ -192,3 +192,87 @@ async def test_search_top_three_options_preserves_blr_origin_isolation(db):
         matched = find_catalog_flight(option_id=opt.option_id, destination="Goa", origin="BLR")
         assert matched is not None
         assert matched["origin_airport_code"] == "BLR"
+
+
+@pytest.mark.asyncio
+async def test_mcp_search_and_hold_convenience_flight_records_blr_never_cok(db):
+    """Searching from BLR and holding convenience/AI-840 flights persists BLR (never COK)."""
+    import json
+    from types import SimpleNamespace
+    from backend.mcp_server import (
+        AppContext,
+        create_trip as mcp_create_trip,
+        get_itinerary_and_ledger as mcp_get_itinerary_and_ledger,
+        hold_option as mcp_hold_option,
+        search_top_three_options as mcp_search_top_three_options,
+    )
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-blr-hold", "Goa", 8_000_000, "init-blr-hold")
+
+    # 1. Search evening flights BLR -> Goa (includes convenience + AI-840)
+    search_res = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-blr-hold",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-13T17:00:00+05:30",
+        end_iso="2026-12-13T23:59:00+05:30",
+    )
+    assert len(search_res["options"]) == 3
+    for opt in search_res["options"]:
+        assert opt["origin_airport_code"] == "BLR"
+        assert opt["origin_airport"] == "BLR (Kempegowda)"
+        assert opt["origin_airport_code"] != "COK"
+
+    conv_opt = next(o for o in search_res["options"] if o["archetype"] == "convenience")
+    hold_conv = await mcp_hold_option(
+        ctx,
+        trip_id="trip-blr-hold",
+        item_id=conv_opt["option_id"],
+        category="FLIGHT",
+        title=conv_opt["title"],
+        price_paise=conv_opt["total_price_paise"],
+        cancel_fee_bps=conv_opt["cancel_fee_bps"],
+        start_iso="2026-12-13T17:20:00+05:30",
+        end_iso="2026-12-13T18:35:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-blr-conv",
+        expected_version=1,
+    )
+    assert hold_conv["origin_airport_code"] == "BLR"
+    assert hold_conv["origin_airport"] == "BLR (Kempegowda)"
+    assert hold_conv["item"]["metadata"]["origin_airport_code"] == "BLR"
+    assert hold_conv["item"]["metadata"]["origin_airport"] == "BLR (Kempegowda)"
+
+    # 2. Explicitly hold AI-840 from BLR with custom item_id + origin='BLR' (COK->BLR AI-840 also exists)
+    ai840 = next(f for f in get_flights("Goa", origin="BLR") if f["flight_number"] == "AI-840")
+    hold_ai840 = await mcp_hold_option(
+        ctx,
+        trip_id="trip-blr-hold",
+        item_id="custom-flt-ai840",
+        category="FLIGHT",
+        title=ai840["title"],
+        price_paise=ai840["price_paise"],
+        cancel_fee_bps=ai840["cancel_fee_bps"],
+        start_iso="2026-12-13T17:20:00+05:30",
+        end_iso="2026-12-13T18:35:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-blr-ai840",
+        expected_version=2,
+        origin="BLR",
+        destination="Goa",
+        option_id=ai840["option_id"],
+    )
+    assert hold_ai840["origin_airport_code"] == "BLR"
+    assert hold_ai840["origin_airport"] == "BLR (Kempegowda)"
+    assert hold_ai840["destination_airport_code"] == ai840["destination_airport_code"]
+    assert hold_ai840["item"]["metadata"]["origin_airport_code"] == "BLR"
+
+    # Verify persisted SQLite metadata_json via get_itinerary_and_ledger
+    state = await mcp_get_itinerary_and_ledger(ctx, "trip-blr-hold")
+    for item in state["items"]:
+        meta = json.loads(item["metadata_json"])
+        assert meta["origin_airport_code"] == "BLR"
+        assert meta["origin_airport"] == "BLR (Kempegowda)"

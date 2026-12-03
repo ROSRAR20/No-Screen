@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -80,6 +81,7 @@ async def _fetch_item(db: aiosqlite.Connection, trip_id: str, item_id: str) -> d
         raise LedgerError(f"Item {item_id} not found for trip {trip_id}")
     data = dict(row)
     data["price_rupees"] = format_rupees_decimal(int(data["price_paise"]))
+    data["metadata"] = json.loads(data.get("metadata_json") or "{}")
     return data
 
 
@@ -301,6 +303,7 @@ async def hold_item(
     ttl_seconds: int,
     idempotency_key: str,
     expected_version: int,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Place a temporary hold on an itinerary item if budget and version allow."""
     if price_paise < 0:
@@ -376,11 +379,12 @@ async def hold_item(
                             start_iso = trow["end_iso"]
                             break
 
+                metadata_json = json.dumps(metadata, sort_keys=True) if metadata else "{}"
                 await db.execute(
                     "INSERT INTO itinerary_items "
                     "(item_id, trip_id, category, title, status, price_paise, cancel_fee_bps, "
                     "start_iso, end_iso, pnr, hold_expires_at, metadata_json) "
-                    "VALUES (?, ?, ?, ?, 'HELD', ?, ?, ?, ?, NULL, ?, '{}')",
+                    "VALUES (?, ?, ?, ?, 'HELD', ?, ?, ?, ?, NULL, ?, ?)",
                     (
                         item_id,
                         trip_id,
@@ -391,6 +395,7 @@ async def hold_item(
                         start_iso,
                         end_iso,
                         expires_iso,
+                        metadata_json,
                     ),
                 )
                 await db.execute(

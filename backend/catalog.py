@@ -905,6 +905,11 @@ def get_flights(
     ]
 
 
+_COMPOSITE_FLIGHT_ID_RE = re.compile(
+    r"^FLT-([A-Z0-9]{3})-([A-Z0-9]{3})-(\d{8})-([A-Z0-9]+)$"
+)
+
+
 def find_catalog_flight(
     *,
     option_id: str | None = None,
@@ -912,21 +917,40 @@ def find_catalog_flight(
     destination: str | None = None,
     origin: str | None = None,
     departure_date: str = "2026-12-13",
+    price_paise: int | None = None,
+    travelers_count: int = 1,
 ) -> dict[str, Any] | None:
     """Locate a flight item with strict composite route binding on origin and destination."""
     _, dest_iata_set = _resolve_iata_targets(destination) if destination else (None, None)
     _, orig_iata_set = _resolve_iata_targets(origin) if origin else (None, None)
+    dep_date_clean = departure_date.split("T", 1)[0]
+
+    # If a composite FLT-{ORIG}-{DEST}-{YYYYMMDD}-{FNUM} key is passed, validate its corridor first
+    if option_id:
+        comp_match = _COMPOSITE_FLIGHT_ID_RE.match(option_id.strip().upper())
+        if comp_match:
+            comp_orig, comp_dest, comp_ymd, _ = comp_match.groups()
+            if orig_iata_set is not None and comp_orig not in orig_iata_set:
+                return None
+            if dest_iata_set is not None and comp_dest not in dest_iata_set:
+                return None
+            comp_date = f"{comp_ymd[:4]}-{comp_ymd[4:6]}-{comp_ymd[6:8]}"
+            corridor_flights = get_flights(comp_dest, origin=comp_orig, departure_date=comp_date)
+            for item in corridor_flights:
+                if item["option_id"] == option_id.strip().upper():
+                    return dict(item)
+            return None
 
     if destination:
-        candidates = get_flights(destination, origin=origin, departure_date=departure_date)
+        candidates = get_flights(destination, origin=origin, departure_date=dep_date_clean)
     elif origin:
         candidates = [
-            _apply_departure_date(item, departure_date)
+            _apply_departure_date(item, dep_date_clean)
             for item in CATALOG["FLIGHT"]
             if item.get("origin_airport_code") in orig_iata_set
         ]
     else:
-        candidates = [dict(item) for item in CATALOG["FLIGHT"]]
+        candidates = [_apply_departure_date(item, dep_date_clean) for item in CATALOG["FLIGHT"]]
 
     if option_id:
         for item in candidates:
@@ -937,13 +961,21 @@ def find_catalog_flight(
                     continue
                 return dict(item)
     if title:
+        title_matches: list[dict[str, Any]] = []
         for item in candidates:
             if item["title"] == title:
                 if orig_iata_set is not None and item.get("origin_airport_code") not in orig_iata_set:
                     continue
                 if dest_iata_set is not None and item.get("destination_airport_code") not in dest_iata_set:
                     continue
-                return dict(item)
+                title_matches.append(dict(item))
+        if title_matches:
+            if price_paise is not None:
+                pax = max(1, int(travelers_count))
+                for m in title_matches:
+                    if m["price_paise"] == price_paise or m["price_paise"] * pax == price_paise:
+                        return m
+            return title_matches[0]
     return None
 
 

@@ -231,12 +231,14 @@ async def search_top_three_options(
         payload = result.model_dump()
         cat_norm = normalize_category(category)
         if cat_norm == "FLIGHT":
+            dep_date_str = start_iso.split("T", 1)[0]
             for opt in payload.get("options", []):
                 flight_item = find_catalog_flight(
                     option_id=opt.get("option_id"),
                     title=opt.get("title"),
                     destination=destination,
                     origin=origin,
+                    departure_date=dep_date_str,
                 )
                 dep_hr = flight_item.get("departure_hour") if flight_item else None
                 dur_mins = flight_item.get("duration_mins") if flight_item else None
@@ -251,7 +253,9 @@ async def search_top_three_options(
                 if "arrival_time" in date_fields:
                     opt["arrival_time"] = date_fields["arrival_time"]
                 if flight_item:
+                    opt["origin_airport_code"] = flight_item["origin_airport_code"]
                     opt["origin_airport"] = flight_item["origin_airport"]
+                    opt["destination_airport_code"] = flight_item["destination_airport_code"]
                     opt["destination_airport"] = flight_item["destination_airport"]
                     opt["arrival_airport"] = flight_item["arrival_airport"]
                     opt["airport_code"] = flight_item["airport_code"]
@@ -330,10 +334,14 @@ async def hold_option(
     ttl_seconds: Annotated[int, Field(description="Hold expiration window in seconds (e.g. 300 for 5 minutes).")],
     idempotency_key: Annotated[str, Field(description="Unique deterministic key for this hold request.")],
     expected_version: Annotated[int, Field(description="Current trip itinerary_version for optimistic concurrency control.")],
+    origin: Annotated[str | None, Field(description="Optional origin city or IATA code (e.g. 'BLR') from search_top_three_options.")] = None,
+    destination: Annotated[str | None, Field(description="Optional destination city or IATA code (e.g. 'GOI', 'GOX', 'Goa') from search_top_three_options.")] = None,
+    option_id: Annotated[str | None, Field(description="Optional exact option_id from search_top_three_options (e.g. 'FLT-BLR-GOX-20261213-AI840').")] = None,
 ) -> dict[str, Any]:
     """Place a temporary budget hold on an option (Step 1 of two-step booking).
 
     Creates a temporary hold; call commit_hold next with the returned hold_id (item_id), updated expected_version, and a unique idempotency_key to finalize booking and get a PNR.
+    Pass the selected option_id (and origin/destination for FLIGHTs) so the exact corridor is preserved.
     Always speak the departure date and the exact arrival airport (e.g. Dabolim GOI vs Mopa GOX) when presenting flight choices.
     """
     try:
@@ -343,6 +351,44 @@ async def hold_option(
                 f"Invalid category {category!r}. Must be one of {', '.join(VALID_ITEM_CATEGORIES)}."
             )
         db = _get_db(ctx)
+        flight_item: dict[str, Any] | None = None
+        hold_metadata: dict[str, Any] | None = None
+        if cat == "FLIGHT":
+            async with db.execute(
+                "SELECT destination FROM trips WHERE trip_id = ?",
+                (trip_id,),
+            ) as cur:
+                trip_row = await cur.fetchone()
+            trip_dest = trip_row["destination"] if trip_row is not None else None
+            async with db.execute(
+                "SELECT COUNT(*) AS cnt FROM travelers WHERE trip_id = ?",
+                (trip_id,),
+            ) as cur:
+                pax_row = await cur.fetchone()
+            pax_cnt = max(1, int(pax_row["cnt"])) if pax_row is not None else 1
+            flight_item = find_catalog_flight(
+                option_id=option_id or item_id,
+                title=title,
+                destination=destination or trip_dest,
+                origin=origin,
+                departure_date=start_iso.split("T", 1)[0],
+                price_paise=price_paise,
+                travelers_count=pax_cnt,
+            )
+            if flight_item:
+                hold_metadata = {
+                    "origin_airport_code": flight_item["origin_airport_code"],
+                    "origin_airport": flight_item["origin_airport"],
+                    "destination_airport_code": flight_item["destination_airport_code"],
+                    "destination_airport": flight_item["destination_airport"],
+                    "arrival_airport": flight_item["arrival_airport"],
+                    "airport_code": flight_item["airport_code"],
+                    "arrival_airport_code": flight_item["arrival_airport_code"],
+                    "arrival_airport_name": flight_item["arrival_airport_name"],
+                    "display_name": flight_item["display_name"],
+                    "route_seed": flight_item.get("route_seed"),
+                }
+
         res = await _hold_item(
             db,
             trip_id=trip_id,
@@ -356,6 +402,7 @@ async def hold_option(
             ttl_seconds=ttl_seconds,
             idempotency_key=idempotency_key,
             expected_version=expected_version,
+            metadata=hold_metadata,
         )
         fee_bps = int(res["item"]["cancel_fee_bps"])
         res["hold_id"] = res["item"]["item_id"]
@@ -371,26 +418,16 @@ async def hold_option(
         res["departure_time"] = date_fields["departure_time"]
         res["departure_date_str"] = date_fields["departure_date_str"]
         res["arrival_time"] = format_flight_date_fields(res["item"]["end_iso"])["departure_time_iso"]
-        if cat == "FLIGHT":
-            async with db.execute(
-                "SELECT destination FROM trips WHERE trip_id = ?",
-                (trip_id,),
-            ) as cur:
-                trip_row = await cur.fetchone()
-            trip_dest = trip_row["destination"] if trip_row is not None else None
-            flight_item = find_catalog_flight(
-                option_id=res["item"]["item_id"],
-                title=res["item"]["title"],
-                destination=trip_dest,
-            )
-            if flight_item:
-                res["origin_airport"] = flight_item["origin_airport"]
-                res["destination_airport"] = flight_item["destination_airport"]
-                res["arrival_airport"] = flight_item["arrival_airport"]
-                res["airport_code"] = flight_item["airport_code"]
-                res["arrival_airport_code"] = flight_item["arrival_airport_code"]
-                res["arrival_airport_name"] = flight_item["arrival_airport_name"]
-                res["display_name"] = flight_item["display_name"]
+        if cat == "FLIGHT" and flight_item:
+            res["origin_airport_code"] = flight_item["origin_airport_code"]
+            res["origin_airport"] = flight_item["origin_airport"]
+            res["destination_airport_code"] = flight_item["destination_airport_code"]
+            res["destination_airport"] = flight_item["destination_airport"]
+            res["arrival_airport"] = flight_item["arrival_airport"]
+            res["airport_code"] = flight_item["airport_code"]
+            res["arrival_airport_code"] = flight_item["arrival_airport_code"]
+            res["arrival_airport_name"] = flight_item["arrival_airport_name"]
+            res["display_name"] = flight_item["display_name"]
         return _sanitize_rupee_fields(res)
     except Exception as exc:
         _raise_tool_error(exc)
