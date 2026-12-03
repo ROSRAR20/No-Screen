@@ -231,6 +231,29 @@ def _whole_rupee_paise(paise: float | int) -> int:
     return int(round(float(paise) / 100.0)) * 100
 
 
+def _time_slot_code(dep_hr: float) -> str:
+    """Return 3-letter departure window code (MOR/AFT/EVE) for directional flight item IDs."""
+    if dep_hr < 12.0:
+        return "MOR"
+    if dep_hr < 17.0:
+        return "AFT"
+    return "EVE"
+
+
+def _format_flight_item_id(
+    origin_iata: str,
+    dest_iata: str,
+    flight_number: str,
+    departure_date: str,
+    dep_hr: float,
+) -> str:
+    """Build strict directional ID: FLI-{origin}-{destination}-{flight_number}-{date}-{slot}."""
+    dep_date_compact = departure_date.split("T", 1)[0].replace("-", "")
+    fnum_clean = re.sub(r"[^A-Z0-9]", "", flight_number.upper())
+    slot = _time_slot_code(dep_hr)
+    return f"FLI-{origin_iata}-{dest_iata}-{fnum_clean}-{dep_date_compact}-{slot}"
+
+
 def _build_flights_for_route(
     origin: str,
     dest: str,
@@ -266,7 +289,6 @@ def _build_flights_for_route(
         )
     flights: list[dict[str, Any]] = []
     dep_date_clean = departure_date.split("T", 1)[0]
-    dep_date_compact = dep_date_clean.replace("-", "")
     default_date_info = format_flight_date_fields(f"{dep_date_clean}T00:00:00+05:30")
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
@@ -278,9 +300,10 @@ def _build_flights_for_route(
         dest_airport_code, dest_airport_label, dest_arrival_display, dest_airport_name = _airport_for_city(
             forced_dest_iata or dest, idx
         )
-        fnum_clean = re.sub(r"[^A-Z0-9]", "", fnum.upper())
         composite_seed = f"{origin_iata}:{dest_airport_code}:{dep_date_clean}:{fnum}"
-        composite_id = f"FLT-{origin_iata}-{dest_airport_code}-{dep_date_compact}-{fnum_clean}"
+        composite_id = _format_flight_item_id(
+            origin_iata, dest_airport_code, fnum, dep_date_clean, dep_hr
+        )
         display_name = f"{airline} {fnum} to {dest_arrival_display}"
         time_info = format_flight_date_fields(
             f"{dep_date_clean}T00:00:00+05:30",
@@ -802,15 +825,16 @@ def _display_label(place: str, code: str) -> str:
 def _apply_departure_date(item: dict[str, Any], departure_date: str) -> dict[str, Any]:
     """Return a copy of a flight dict bound cleanly to the requested departure_date."""
     dep_date_clean = departure_date.split("T", 1)[0]
-    if item["option_id"].endswith(f"-{dep_date_clean.replace('-', '')}-{re.sub(r'[^A-Z0-9]', '', item['flight_number'].upper())}"):
+    origin_iata = str(item["origin_airport_code"])
+    dest_iata = str(item["destination_airport_code"])
+    fnum = str(item["flight_number"])
+    dep_hr = float(item["departure_hour"])
+    composite_id = _format_flight_item_id(
+        origin_iata, dest_iata, fnum, dep_date_clean, dep_hr
+    )
+    if item["option_id"] == composite_id:
         return dict(item)
     clone = dict(item)
-    origin_iata = str(clone["origin_airport_code"])
-    dest_iata = str(clone["destination_airport_code"])
-    dep_date_compact = dep_date_clean.replace("-", "")
-    fnum = str(clone["flight_number"])
-    fnum_clean = re.sub(r"[^A-Z0-9]", "", fnum.upper())
-    composite_id = f"FLT-{origin_iata}-{dest_iata}-{dep_date_compact}-{fnum_clean}"
     composite_seed = f"{origin_iata}:{dest_iata}:{dep_date_clean}:{fnum}"
     date_info = format_flight_date_fields(
         f"{dep_date_clean}T00:00:00+05:30",
@@ -906,7 +930,7 @@ def get_flights(
 
 
 _COMPOSITE_FLIGHT_ID_RE = re.compile(
-    r"^FLT-([A-Z0-9]{3})-([A-Z0-9]{3})-(\d{8})-([A-Z0-9]+)$"
+    r"^FLI-([A-Z0-9]{3})-([A-Z0-9]{3})-([A-Z0-9]+)-(\d{8})(?:-(MOR|AFT|EVE))?$"
 )
 
 
@@ -920,20 +944,26 @@ def find_catalog_flight(
     price_paise: int | None = None,
     travelers_count: int = 1,
 ) -> dict[str, Any] | None:
-    """Locate a flight item with strict composite route binding on origin and destination."""
+    """Locate a flight item with strict composite directional binding on origin and destination."""
     _, dest_iata_set = _resolve_iata_targets(destination) if destination else (None, None)
     _, orig_iata_set = _resolve_iata_targets(origin) if origin else (None, None)
     dep_date_clean = departure_date.split("T", 1)[0]
 
-    # If a composite FLT-{ORIG}-{DEST}-{YYYYMMDD}-{FNUM} key is passed, validate its corridor first
+    # If a directional FLI-{ORIG}-{DEST}-{FNUM}-{YYYYMMDD}-{SLOT} key is passed, enforce its exact direction
     if option_id:
         comp_match = _COMPOSITE_FLIGHT_ID_RE.match(option_id.strip().upper())
         if comp_match:
-            comp_orig, comp_dest, comp_ymd, _ = comp_match.groups()
-            if orig_iata_set is not None and comp_orig not in orig_iata_set:
-                return None
-            if dest_iata_set is not None and comp_dest not in dest_iata_set:
-                return None
+            comp_orig, comp_dest, _, comp_ymd, _ = comp_match.groups()
+            if orig_iata_set is not None:
+                if comp_orig not in orig_iata_set:
+                    return None
+                if dest_iata_set is not None and comp_dest not in dest_iata_set:
+                    return None
+            elif dest_iata_set is not None:
+                # origin omitted (e.g. hold_option inferred trip_dest): allow outbound (comp_dest in trip_dest)
+                # or return leg (comp_orig in trip_dest), never unrelated corridors
+                if comp_dest not in dest_iata_set and comp_orig not in dest_iata_set:
+                    return None
             comp_date = f"{comp_ymd[:4]}-{comp_ymd[4:6]}-{comp_ymd[6:8]}"
             corridor_flights = get_flights(comp_dest, origin=comp_orig, departure_date=comp_date)
             for item in corridor_flights:
