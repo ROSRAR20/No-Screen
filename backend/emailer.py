@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -10,6 +11,7 @@ import json
 import logging
 import os
 import smtplib
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -365,6 +367,62 @@ def _build_receipt_bodies(
     return subject, text_body, html_body
 
 
+def _send_smtp_sync(gmail_addr: str, gmail_pass: str, msg: EmailMessage) -> dict[str, Any]:
+    """Run synchronous Gmail STARTTLS SMTP dispatch in a worker thread."""
+    server = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+    try:
+        ehlo_code, ehlo_msg = server.ehlo()
+        tls_code, tls_msg = server.starttls()
+        server.ehlo()
+        login_code, login_msg = server.login(gmail_addr, gmail_pass)
+        refused = server.send_message(msg)
+        try:
+            noop_code, noop_msg = server.noop()
+            server.quit()
+        except Exception as cleanup_exc:
+            logger.warning("Post-send SMTP cleanup/logging warning: %s", cleanup_exc)
+            noop_code, noop_msg = None, None
+    except Exception:
+        try:
+            server.close()
+        except Exception:
+            pass
+        raise
+    return {
+        "ehlo": (ehlo_code, ehlo_msg),
+        "starttls": (tls_code, tls_msg),
+        "login": (login_code, login_msg),
+        "refused": refused,
+        "noop": (noop_code, noop_msg),
+    }
+
+
+def _mocked_sent_fallback(
+    trip_id: str,
+    recipient_email: str,
+    idempotency_key: str,
+    text_body: str,
+    ics_content: str,
+    reason: str | None = None,
+) -> tuple[str, str]:
+    """Log rendered confirmation receipt + ICS and mint a simulated HIPB-MSG ID."""
+    logger.warning(
+        "[EMAIL] SMTP egress blocked; dumping rendered confirmation and .ics payload to logs. "
+        "trip_id=%s recipient=%s reason=%s\n--- TEXT RECEIPT ---\n%s\n--- ICS ---\n%s",
+        trip_id,
+        recipient_email,
+        reason or "HIPB_MOCK_EMAIL=1",
+        text_body,
+        ics_content,
+    )
+    digest = (
+        hashlib.sha256(f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8"))
+        .hexdigest()[:12]
+        .upper()
+    )
+    return f"HIPB-MSG-{digest}", "MOCKED_SENT"
+
+
 async def send_confirmation_email(
     db: aiosqlite.Connection,
     trip_id: str,
@@ -405,21 +463,31 @@ async def send_confirmation_email(
                 "Idempotency key reused for a different trip or recipient email"
             )
         existing_dict = dict(existing)
-        is_mock = str(existing_dict.get("provider_message_id") or "").startswith("<mock-")
+        msg_id_val = str(existing_dict.get("provider_message_id") or "")
+        is_dry = msg_id_val.startswith("<mock-")
+        is_mocked_sent = msg_id_val.startswith("HIPB-MSG-")
+        if is_mocked_sent:
+            replay_status = "MOCKED_SENT"
+        elif dry_run or is_dry:
+            replay_status = "DRY_RUN"
+        else:
+            replay_status = "LIVE_SENT"
         return {
             **existing_dict,
             "subject": subject,
             "text_body": text_body,
             "html_body": html_body,
             "ics_content": ics_content,
-            "dry_run": dry_run or is_mock,
-            "delivery_status": "DRY_RUN" if (dry_run or is_mock) else "LIVE_SENT",
+            "dry_run": dry_run or is_dry or is_mocked_sent,
+            "delivery_status": replay_status,
             "smtp_error": None,
         }
 
     gmail_addr = os.getenv("GMAIL_ADDRESS", "").strip()
     gmail_pass = os.getenv("GMAIL_APP_PASSWORD", "").strip()
-    use_dry_run = dry_run or not (gmail_addr and gmail_pass)
+    mock_email_env = os.getenv("HIPB_MOCK_EMAIL", "").strip() == "1"
+    use_dry_run = dry_run or (not mock_email_env and not (gmail_addr and gmail_pass))
+    smtp_error_str: str | None = None
 
     if use_dry_run:
         digest = hashlib.sha256(
@@ -427,6 +495,15 @@ async def send_confirmation_email(
         ).hexdigest()[:12]
         provider_message_id = f"<mock-{digest}@hipb.local>"
         delivery_status = "DRY_RUN"
+    elif mock_email_env:
+        provider_message_id, delivery_status = _mocked_sent_fallback(
+            trip_id=trip_id,
+            recipient_email=recipient_email,
+            idempotency_key=idempotency_key,
+            text_body=text_body,
+            ics_content=ics_content,
+        )
+        use_dry_run = True
     else:
         msg_id = f"<{uuid.uuid4().hex}@hipb.local>"
         msg = build_confirmation_email_message(
@@ -440,13 +517,19 @@ async def send_confirmation_email(
         )
 
         try:
-            server = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
-            ehlo_code, ehlo_msg = server.ehlo()
-            tls_code, tls_msg = server.starttls()
-            server.ehlo()
-            login_code, login_msg = server.login(gmail_addr, gmail_pass)
-            refused = server.send_message(msg)
-        except (smtplib.SMTPException, OSError) as exc:
+            smtp_meta = await asyncio.to_thread(_send_smtp_sync, gmail_addr, gmail_pass, msg)
+        except (OSError, socket.error) as exc:
+            smtp_error_str = str(exc)
+            provider_message_id, delivery_status = _mocked_sent_fallback(
+                trip_id=trip_id,
+                recipient_email=recipient_email,
+                idempotency_key=idempotency_key,
+                text_body=text_body,
+                ics_content=ics_content,
+                reason=smtp_error_str,
+            )
+            use_dry_run = True
+        except smtplib.SMTPException as exc:
             logger.error(
                 "SMTP live send FAILED trip_id=%s recipient=%s error=%s",
                 trip_id,
@@ -460,14 +543,19 @@ async def send_confirmation_email(
                 "provider_message_id": None,
                 "sent_at": None,
                 "subject": subject,
+                "text_body": text_body,
+                "html_body": html_body,
                 "ics_content": ics_content,
                 "dry_run": False,
                 "delivery_status": "FAILED",
                 "smtp_error": str(exc),
             }
-
-        try:
-            noop_code, noop_msg = server.noop()
+        else:
+            ehlo_code, ehlo_msg = smtp_meta["ehlo"]
+            tls_code, tls_msg = smtp_meta["starttls"]
+            login_code, login_msg = smtp_meta["login"]
+            refused = smtp_meta["refused"]
+            noop_code, noop_msg = smtp_meta["noop"]
             logger.info(
                 "SMTP live send trip_id=%s recipient=%s message_id=%s "
                 "ehlo=(%s, %r) starttls=(%s, %r) login=(%s, %r) refused=%s noop=(%s, %r)",
@@ -484,11 +572,8 @@ async def send_confirmation_email(
                 noop_code,
                 noop_msg,
             )
-            server.quit()
-        except Exception as exc:
-            logger.warning("Post-send SMTP cleanup/logging warning: %s", exc)
-        provider_message_id = msg_id
-        delivery_status = "LIVE_SENT"
+            provider_message_id = msg_id
+            delivery_status = "LIVE_SENT"
 
     sent_at = datetime.now(timezone.utc).isoformat()
     async with begin_immediate(db):
@@ -514,5 +599,5 @@ async def send_confirmation_email(
         "ics_content": ics_content,
         "dry_run": use_dry_run,
         "delivery_status": delivery_status,
-        "smtp_error": None,
+        "smtp_error": smtp_error_str,
     }
