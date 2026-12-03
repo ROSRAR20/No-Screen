@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,51 @@ def _normalize_place(place: str | None) -> str:
     return raw.upper()
 
 
+_AIRPORT_INFO: dict[str, tuple[str, str, str]] = {
+    "BLR": ("BLR", "BLR (Kempegowda)", "Kempegowda (BLR)"),
+    "BOM": ("BOM", "BOM (Chhatrapati Shivaji)", "Chhatrapati Shivaji (BOM)"),
+    "DEL": ("DEL", "DEL (Indira Gandhi Intl)", "Indira Gandhi Intl (DEL)"),
+    "HYD": ("HYD", "HYD (Rajiv Gandhi Intl)", "Rajiv Gandhi Intl (HYD)"),
+    "COK": ("COK", "COK (Cochin Intl)", "Cochin Intl (COK)"),
+    "JAI": ("JAI", "JAI (Jaipur Intl)", "Jaipur Intl (JAI)"),
+    "COORG": ("MYQ", "MYQ (Mysuru - Coorg Gateway)", "Mysuru (MYQ, Coorg Gateway)"),
+}
+
+_GOA_AIRPORTS: tuple[tuple[str, str, str], tuple[str, str, str]] = (
+    ("GOI", "GOI (Dabolim - South Goa)", "Dabolim (GOI, South Goa)"),
+    ("GOX", "GOX (Mopa - North Goa)", "Mopa (GOX, North Goa)"),
+)
+
+
+def _airport_for_city(city_code: str, variant_idx: int) -> tuple[str, str, str]:
+    """Return (airport_code, catalog_airport_label, arrival_display_label) for a city code."""
+    code_up = city_code.strip().upper()
+    if code_up == "GOA":
+        return _GOA_AIRPORTS[0] if (variant_idx % 2 == 1) else _GOA_AIRPORTS[1]
+    if code_up in _AIRPORT_INFO:
+        return _AIRPORT_INFO[code_up]
+    short_code = re.sub(r"[^A-Z]", "", code_up)[:3] or "IND"
+    city_label = code_up.title()
+    return (short_code, f"{short_code} ({city_label} Airport)", f"{city_label} ({short_code})")
+
+
+def format_flight_date_fields(iso_str: str, dep_hour: float | None = None) -> dict[str, str]:
+    """Format departure_date, departure_date_str, and 12-hour departure_time from an ISO string."""
+    dt = datetime.fromisoformat(iso_str)
+    if dep_hour is not None:
+        total_mins = int(round(float(dep_hour) * 60)) % (24 * 60)
+        hh24, mm = divmod(total_mins, 60)
+    else:
+        hh24, mm = dt.hour, dt.minute
+    period = "AM" if hh24 < 12 else "PM"
+    hh12 = hh24 % 12 or 12
+    return {
+        "departure_date": f"{dt.strftime('%b')} {dt.day}, {dt.year}",
+        "departure_date_str": f"{dt.strftime('%A')}, {dt.strftime('%b')} {dt.day}, {dt.year}",
+        "departure_time": f"{hh12}:{mm:02d} {period}",
+    }
+
+
 def _build_flights_for_route(
     origin: str,
     dest: str,
@@ -117,10 +163,24 @@ def _build_flights_for_route(
             ]
         )
     flights: list[dict[str, Any]] = []
+    default_date_info = format_flight_date_fields("2026-12-12T00:00:00+05:30")
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
         arr_total = dep_hr + (dur / 60.0)
+        _, origin_airport_label, _ = _airport_for_city(origin, idx)
+        dest_airport_code, dest_airport_label, dest_arrival_display = _airport_for_city(dest, idx)
+        display_name = f"{airline} {fnum} to {dest_arrival_display}"
+        time_info = format_flight_date_fields("2026-12-12T00:00:00+05:30", dep_hour=dep_hr)
+        flight_meta = {
+            "origin_airport": origin_airport_label,
+            "destination_airport": dest_airport_label,
+            "arrival_airport": dest_arrival_display,
+            "airport_code": dest_airport_code,
+            "display_name": display_name,
+            "departure_date_str": default_date_info["departure_date_str"],
+            "departure_time": time_info["departure_time"],
+        }
         flights.append(
             {
                 "option_id": f"FLT-{prefix}-{idx:02d}",
@@ -139,6 +199,8 @@ def _build_flights_for_route(
                 "refundable": refl,
                 "title": f"{airline} {fnum} ({hh:02d}:{mm:02d})",
                 "highlights": hl,
+                **flight_meta,
+                "metadata": flight_meta,
             }
         )
     return flights
@@ -626,6 +688,29 @@ def get_flights(destination: str, origin: str | None = None) -> list[dict[str, A
     base_paise = _seed_int(f"flight:{eff_orig}-{dest_norm}", 360_000, 540_000)
     base_mins = _seed_int(f"dur:{eff_orig}-{dest_norm}", 65, 135)
     return _build_flights_for_route(eff_orig, dest_norm, base_paise, base_mins)
+
+
+def find_catalog_flight(
+    *,
+    option_id: str | None = None,
+    title: str | None = None,
+    destination: str | None = None,
+    origin: str | None = None,
+) -> dict[str, Any] | None:
+    """Locate a flight item by option_id or title/destination (including fallback routes)."""
+    if option_id:
+        for item in CATALOG["FLIGHT"]:
+            if item["option_id"] == option_id:
+                return dict(item)
+    if destination:
+        for item in get_flights(destination, origin=origin):
+            if (option_id and item["option_id"] == option_id) or (title and item["title"] == title):
+                return dict(item)
+    if title:
+        for item in CATALOG["FLIGHT"]:
+            if item["title"] == title:
+                return dict(item)
+    return None
 
 
 def get_hotels(destination: str) -> list[dict[str, Any]]:

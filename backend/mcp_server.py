@@ -16,7 +16,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from backend.catalog import normalize_category
+from backend.catalog import (
+    find_catalog_flight,
+    format_flight_date_fields,
+    normalize_category,
+)
 from backend.db import init_db, reset_demo_data as _reset_demo_data
 from backend.decision import (
     NoFeasibleOptionsError,
@@ -178,6 +182,7 @@ async def search_top_three_options(
     """Search the catalog and return at most 3 ranked Rule-of-Three options (best_value, balanced, convenience).
 
     Automatically filters out options exceeding available_paise, honors saved rejection_notes, and prevents overlapping activities.
+    Always speak the departure date and the exact arrival airport (e.g. Dabolim GOI vs Mopa GOX) when presenting flight choices.
     """
     try:
         result = await _search_top_three_options(
@@ -192,7 +197,27 @@ async def search_top_three_options(
             travelers_count=travelers_count,
             prefer_nonstop=prefer_nonstop,
         )
-        return result.model_dump()
+        payload = result.model_dump()
+        if normalize_category(category) == "FLIGHT":
+            for opt in payload.get("options", []):
+                flight_item = find_catalog_flight(
+                    option_id=opt.get("option_id"),
+                    title=opt.get("title"),
+                    destination=destination,
+                    origin=origin,
+                )
+                dep_hr = flight_item.get("departure_hour") if flight_item else None
+                date_fields = format_flight_date_fields(start_iso, dep_hour=dep_hr)
+                opt["departure_date"] = date_fields["departure_date"]
+                opt["departure_date_str"] = date_fields["departure_date_str"]
+                opt["departure_time"] = date_fields["departure_time"]
+                if flight_item:
+                    opt["origin_airport"] = flight_item["origin_airport"]
+                    opt["destination_airport"] = flight_item["destination_airport"]
+                    opt["arrival_airport"] = flight_item["arrival_airport"]
+                    opt["airport_code"] = flight_item["airport_code"]
+                    opt["display_name"] = flight_item["display_name"]
+        return payload
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -259,6 +284,7 @@ async def hold_option(
     """Place a temporary budget hold on an option (Step 1 of two-step booking).
 
     Creates a temporary hold; call commit_hold next with the returned hold_id (item_id), updated expected_version, and a unique idempotency_key to finalize booking and get a PNR.
+    Always speak the departure date and the exact arrival airport (e.g. Dabolim GOI vs Mopa GOX) when presenting flight choices.
     """
     try:
         cat = normalize_category(category)
@@ -266,8 +292,9 @@ async def hold_option(
             raise LedgerError(
                 f"Invalid category {category!r}. Must be one of {', '.join(VALID_ITEM_CATEGORIES)}."
             )
+        db = _get_db(ctx)
         res = await _hold_item(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             item_id=item_id,
             category=cat,
@@ -289,6 +316,28 @@ async def hold_option(
             if fee_bps == 0
             else f"{fee_bps / 100:g}% cancellation fee"
         )
+        date_fields = format_flight_date_fields(res["item"]["start_iso"])
+        res["departure_date"] = date_fields["departure_date"]
+        res["departure_time"] = date_fields["departure_time"]
+        res["departure_date_str"] = date_fields["departure_date_str"]
+        if cat == "FLIGHT":
+            async with db.execute(
+                "SELECT destination FROM trips WHERE trip_id = ?",
+                (trip_id,),
+            ) as cur:
+                trip_row = await cur.fetchone()
+            trip_dest = trip_row["destination"] if trip_row is not None else None
+            flight_item = find_catalog_flight(
+                option_id=res["item"]["item_id"],
+                title=res["item"]["title"],
+                destination=trip_dest,
+            )
+            if flight_item:
+                res["origin_airport"] = flight_item["origin_airport"]
+                res["destination_airport"] = flight_item["destination_airport"]
+                res["arrival_airport"] = flight_item["arrival_airport"]
+                res["airport_code"] = flight_item["airport_code"]
+                res["display_name"] = flight_item["display_name"]
         return res
     except Exception as exc:
         _raise_tool_error(exc)
