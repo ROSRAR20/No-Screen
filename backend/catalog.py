@@ -86,6 +86,79 @@ def _normalize_place(place: str | None) -> str:
     return raw.upper()
 
 
+_AIRPORT_ALIASES: dict[str, str] = {
+    "blr": "BLR",
+    "bengaluru": "BLR",
+    "bangalore": "BLR",
+    "bom": "BOM",
+    "mumbai": "BOM",
+    "bombay": "BOM",
+    "del": "DEL",
+    "delhi": "DEL",
+    "new delhi": "DEL",
+    "hyd": "HYD",
+    "hyderabad": "HYD",
+    "cok": "COK",
+    "kochi": "COK",
+    "cochin": "COK",
+    "jai": "JAI",
+    "jaipur": "JAI",
+    "myq": "MYQ",
+    "coorg": "MYQ",
+    "kodagu": "MYQ",
+    "madikeri": "MYQ",
+    "goi": "GOI",
+    "dabolim": "GOI",
+    "south goa": "GOI",
+    "gox": "GOX",
+    "mopa": "GOX",
+    "north goa": "GOX",
+    "goa": "GOA",
+}
+
+
+def normalize_airport_code(place: str | None) -> str:
+    """Normalize a city or airport input into an uppercase IATA/metro code."""
+    if not place:
+        return ""
+    raw = place.strip().lower()
+    if raw in _AIRPORT_ALIASES:
+        return _AIRPORT_ALIASES[raw]
+
+    paren_match = re.match(r"^([^(]+?)\s*\(([^)]+)\)$", raw)
+    if paren_match:
+        name_part = paren_match.group(1).strip()
+        code_part = paren_match.group(2).strip()
+        if code_part in _AIRPORT_ALIASES:
+            return _AIRPORT_ALIASES[code_part]
+        if name_part in _AIRPORT_ALIASES:
+            return _AIRPORT_ALIASES[name_part]
+        cleaned_code = re.sub(r"[^a-z0-9]", "", code_part).upper()
+        if len(cleaned_code) == 3:
+            return cleaned_code
+
+    comma_part = raw.split(",", 1)[0].strip()
+    if comma_part in _AIRPORT_ALIASES:
+        return _AIRPORT_ALIASES[comma_part]
+
+    letters = re.sub(r"[^A-Z0-9]", "", raw.upper())
+    return letters[:3] if len(letters) >= 3 else raw.upper()
+
+
+def _resolve_iata_targets(place: str | None) -> tuple[str, set[str]]:
+    """Resolve a city or IATA airport query into (primary_code, allowed_iata_codes)."""
+    norm_city = _normalize_place(place)
+    norm_iata = normalize_airport_code(place)
+    if norm_iata == "GOA" or (norm_city == "GOA" and norm_iata not in ("GOI", "GOX")):
+        return "GOA", {"GOI", "GOX"}
+    if norm_iata in ("GOI", "GOX"):
+        return norm_iata, {norm_iata}
+    if norm_city == "COORG" or norm_iata == "MYQ":
+        return "MYQ", {"MYQ"}
+    code = norm_iata or norm_city
+    return code, ({code} if code else set())
+
+
 _AIRPORT_INFO: dict[str, tuple[str, str, str, str]] = {
     "BLR": ("BLR", "BLR (Kempegowda)", "Kempegowda (BLR)", "Kempegowda International Airport"),
     "BOM": ("BOM", "BOM (Chhatrapati Shivaji)", "Chhatrapati Shivaji (BOM)", "Chhatrapati Shivaji Maharaj International Airport"),
@@ -107,9 +180,15 @@ def _airport_for_city(city_code: str, variant_idx: int) -> tuple[str, str, str, 
     code_up = city_code.strip().upper()
     if code_up == "GOA":
         return _GOA_AIRPORTS[0] if (variant_idx % 2 == 1) else _GOA_AIRPORTS[1]
+    if code_up == "GOI":
+        return _GOA_AIRPORTS[0]
+    if code_up == "GOX":
+        return _GOA_AIRPORTS[1]
     if code_up in _AIRPORT_INFO:
         return _AIRPORT_INFO[code_up]
-    short_code = re.sub(r"[^A-Z]", "", code_up)[:3] or "IND"
+    if code_up == "MYQ":
+        return _AIRPORT_INFO["COORG"]
+    short_code = re.sub(r"[^A-Z0-9]", "", code_up)[:3] or "IND"
     city_label = code_up.title()
     return (
         short_code,
@@ -158,8 +237,10 @@ def _build_flights_for_route(
     base_paise: int,
     base_mins: int,
     include_extra_slots: bool = False,
+    departure_date: str = "2026-12-13",
+    forced_origin_iata: str | None = None,
+    forced_dest_iata: str | None = None,
 ) -> list[dict[str, Any]]:
-    prefix = f"{origin}-{dest}"
     specs = [
         # 3 early-morning red-eyes (< 8.0)
         ("IndiGo", "6E-101", 5.25, base_mins, 0, int(base_paise * 0.78), 2500, False, ["Early red-eye", "Non-stop"]),
@@ -184,34 +265,48 @@ def _build_flights_for_route(
             ]
         )
     flights: list[dict[str, Any]] = []
-    default_date_info = format_flight_date_fields("2026-12-13T00:00:00+05:30")
+    dep_date_clean = departure_date.split("T", 1)[0]
+    dep_date_compact = dep_date_clean.replace("-", "")
+    default_date_info = format_flight_date_fields(f"{dep_date_clean}T00:00:00+05:30")
     for idx, (airline, fnum, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
         arr_total = dep_hr + (dur / 60.0)
-        _, origin_airport_label, _, _ = _airport_for_city(origin, idx)
-        dest_airport_code, dest_airport_label, dest_arrival_display, dest_airport_name = _airport_for_city(dest, idx)
+        origin_iata, origin_airport_label, _, _ = _airport_for_city(
+            forced_origin_iata or origin, idx
+        )
+        dest_airport_code, dest_airport_label, dest_arrival_display, dest_airport_name = _airport_for_city(
+            forced_dest_iata or dest, idx
+        )
+        fnum_clean = re.sub(r"[^A-Z0-9]", "", fnum.upper())
+        composite_seed = f"{origin_iata}:{dest_airport_code}:{dep_date_clean}:{fnum}"
+        composite_id = f"FLT-{origin_iata}-{dest_airport_code}-{dep_date_compact}-{fnum_clean}"
         display_name = f"{airline} {fnum} to {dest_arrival_display}"
         time_info = format_flight_date_fields(
-            "2026-12-13T00:00:00+05:30",
+            f"{dep_date_clean}T00:00:00+05:30",
             dep_hour=dep_hr,
             duration_mins=dur,
         )
         flight_meta = {
+            "origin_airport_code": origin_iata,
             "origin_airport": origin_airport_label,
+            "destination_airport_code": dest_airport_code,
             "destination_airport": dest_airport_label,
             "arrival_airport": dest_arrival_display,
             "airport_code": dest_airport_code,
             "arrival_airport_code": dest_airport_code,
             "arrival_airport_name": dest_airport_name,
             "display_name": display_name,
+            "departure_date": default_date_info["departure_date"],
             "departure_date_str": default_date_info["departure_date_str"],
             "departure_time": time_info["departure_time_iso"],
             "arrival_time": time_info["arrival_time"],
+            "route_seed": composite_seed,
         }
         flights.append(
             {
-                "option_id": f"FLT-{prefix}-{idx:02d}",
+                "option_id": composite_id,
+                "item_id": composite_id,
                 "category": "FLIGHT",
                 "origin": origin,
                 "destination": dest,
@@ -704,24 +799,110 @@ def _display_label(place: str, code: str) -> str:
     return clean.title() if clean else code
 
 
-def get_flights(destination: str, origin: str | None = None) -> list[dict[str, Any]]:
-    """Return raw flight options for a destination and optional origin (with deterministic fallback)."""
-    dest_norm = _normalize_place(destination)
-    orig_norm = _normalize_place(origin) if origin else None
+def _apply_departure_date(item: dict[str, Any], departure_date: str) -> dict[str, Any]:
+    """Return a copy of a flight dict bound cleanly to the requested departure_date."""
+    dep_date_clean = departure_date.split("T", 1)[0]
+    if item["option_id"].endswith(f"-{dep_date_clean.replace('-', '')}-{re.sub(r'[^A-Z0-9]', '', item['flight_number'].upper())}"):
+        return dict(item)
+    clone = dict(item)
+    origin_iata = str(clone["origin_airport_code"])
+    dest_iata = str(clone["destination_airport_code"])
+    dep_date_compact = dep_date_clean.replace("-", "")
+    fnum = str(clone["flight_number"])
+    fnum_clean = re.sub(r"[^A-Z0-9]", "", fnum.upper())
+    composite_id = f"FLT-{origin_iata}-{dest_iata}-{dep_date_compact}-{fnum_clean}"
+    composite_seed = f"{origin_iata}:{dest_iata}:{dep_date_clean}:{fnum}"
+    date_info = format_flight_date_fields(
+        f"{dep_date_clean}T00:00:00+05:30",
+        dep_hour=float(clone["departure_hour"]),
+        duration_mins=int(clone["duration_mins"]),
+    )
+    meta = dict(clone.get("metadata") or {})
+    meta.update(
+        {
+            "departure_date": date_info["departure_date"],
+            "departure_date_str": date_info["departure_date_str"],
+            "departure_time": date_info["departure_time_iso"],
+            "arrival_time": date_info["arrival_time"],
+            "route_seed": composite_seed,
+        }
+    )
+    clone.update(
+        {
+            "option_id": composite_id,
+            "item_id": composite_id,
+            "departure_date": date_info["departure_date"],
+            "departure_date_str": date_info["departure_date_str"],
+            "departure_time": date_info["departure_time_iso"],
+            "arrival_time": date_info["arrival_time"],
+            "route_seed": composite_seed,
+            "metadata": meta,
+        }
+    )
+    return clone
+
+
+def _matches_flight_route(
+    item: dict[str, Any],
+    dest_iata_set: set[str],
+    orig_iata_set: set[str] | None,
+) -> bool:
+    """Enforce exact composite match on both origin_airport_code and destination_airport_code."""
+    item_orig = item.get("origin_airport_code")
+    item_dest = item.get("destination_airport_code")
+    if not item_orig or not item_dest:
+        return False
+    if item_dest not in dest_iata_set:
+        return False
+    if orig_iata_set is not None and item_orig not in orig_iata_set:
+        return False
+    return item_orig != item_dest
+
+
+def get_flights(
+    destination: str,
+    origin: str | None = None,
+    departure_date: str = "2026-12-13",
+) -> list[dict[str, Any]]:
+    """Return raw flight options strictly matched on origin and destination IATA airport codes."""
+    dest_primary, dest_iata_set = _resolve_iata_targets(destination)
+    orig_primary, orig_iata_set = (
+        _resolve_iata_targets(origin) if origin else (None, None)
+    )
     matches = [
-        dict(item)
+        _apply_departure_date(item, departure_date)
         for item in CATALOG["FLIGHT"]
-        if item["destination"] == dest_norm and (orig_norm is None or item["origin"] == orig_norm)
+        if _matches_flight_route(item, dest_iata_set, orig_iata_set)
     ]
     if matches:
         return matches
 
-    eff_orig = orig_norm or "DEL"
-    if eff_orig == dest_norm:
-        eff_orig = "BLR" if dest_norm != "BLR" else "DEL"
-    base_paise = _seed_int(f"flight:{eff_orig}-{dest_norm}", 360_000, 540_000)
-    base_mins = _seed_int(f"dur:{eff_orig}-{dest_norm}", 65, 135)
-    return _build_flights_for_route(eff_orig, dest_norm, base_paise, base_mins)
+    eff_orig = orig_primary or "DEL"
+    if eff_orig in dest_iata_set or eff_orig == dest_primary:
+        eff_orig = "BLR" if "BLR" not in dest_iata_set else "DEL"
+    forced_orig_iata = None if eff_orig == "GOA" else (
+        next(iter(orig_iata_set)) if (orig_iata_set and len(orig_iata_set) == 1) else eff_orig
+    )
+    forced_dest_iata = None if dest_primary == "GOA" else (
+        next(iter(dest_iata_set)) if len(dest_iata_set) == 1 else dest_primary
+    )
+    dep_date_clean = departure_date.split("T", 1)[0]
+    base_paise = _seed_int(f"flight:{eff_orig}:{dest_primary}:{dep_date_clean}", 360_000, 540_000)
+    base_mins = _seed_int(f"dur:{eff_orig}:{dest_primary}:{dep_date_clean}", 65, 135)
+    generated = _build_flights_for_route(
+        eff_orig,
+        dest_primary,
+        base_paise,
+        base_mins,
+        departure_date=dep_date_clean,
+        forced_origin_iata=forced_orig_iata,
+        forced_dest_iata=forced_dest_iata,
+    )
+    return [
+        item
+        for item in generated
+        if _matches_flight_route(item, dest_iata_set, orig_iata_set)
+    ]
 
 
 def find_catalog_flight(
@@ -730,19 +911,38 @@ def find_catalog_flight(
     title: str | None = None,
     destination: str | None = None,
     origin: str | None = None,
+    departure_date: str = "2026-12-13",
 ) -> dict[str, Any] | None:
-    """Locate a flight item by option_id or title/destination (including fallback routes)."""
-    if option_id:
-        for item in CATALOG["FLIGHT"]:
-            if item["option_id"] == option_id:
-                return dict(item)
+    """Locate a flight item with strict composite route binding on origin and destination."""
+    _, dest_iata_set = _resolve_iata_targets(destination) if destination else (None, None)
+    _, orig_iata_set = _resolve_iata_targets(origin) if origin else (None, None)
+
     if destination:
-        for item in get_flights(destination, origin=origin):
-            if (option_id and item["option_id"] == option_id) or (title and item["title"] == title):
+        candidates = get_flights(destination, origin=origin, departure_date=departure_date)
+    elif origin:
+        candidates = [
+            _apply_departure_date(item, departure_date)
+            for item in CATALOG["FLIGHT"]
+            if item.get("origin_airport_code") in orig_iata_set
+        ]
+    else:
+        candidates = [dict(item) for item in CATALOG["FLIGHT"]]
+
+    if option_id:
+        for item in candidates:
+            if item["option_id"] == option_id or item.get("item_id") == option_id:
+                if orig_iata_set is not None and item.get("origin_airport_code") not in orig_iata_set:
+                    continue
+                if dest_iata_set is not None and item.get("destination_airport_code") not in dest_iata_set:
+                    continue
                 return dict(item)
     if title:
-        for item in CATALOG["FLIGHT"]:
+        for item in candidates:
             if item["title"] == title:
+                if orig_iata_set is not None and item.get("origin_airport_code") not in orig_iata_set:
+                    continue
+                if dest_iata_set is not None and item.get("destination_airport_code") not in dest_iata_set:
+                    continue
                 return dict(item)
     return None
 
