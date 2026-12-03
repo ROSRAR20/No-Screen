@@ -187,7 +187,7 @@ async def test_search_top_three_options_preserves_blr_origin_isolation(db):
     )
     assert len(res.options) == 3
     for opt in res.options:
-        assert opt.option_id.startswith("FLI-BLR-")
+        assert opt.option_id.startswith("FLI:BLR:")
         assert type(opt.total_price_paise) is int
         matched = find_catalog_flight(option_id=opt.option_id, destination="Goa", origin="BLR")
         assert matched is not None
@@ -279,7 +279,9 @@ async def test_mcp_search_and_hold_convenience_flight_records_blr_never_cok(db):
 
 
 def test_return_flight_directional_ids_and_bom_blr_isolation():
-    """BOM -> BLR on Dec 16 returns strictly BOM-origin flights with directional FLI IDs."""
+    """BOM -> BLR on Dec 16 returns strictly BOM-origin flights with FLI:BOM:BLR:date:flight tags."""
+    from backend.catalog import get_item
+
     outbound = get_flights("BOM", origin="BLR", departure_date="2026-12-16")
     inbound = get_flights("BLR", origin="BOM", departure_date="2026-12-16")
 
@@ -300,14 +302,24 @@ def test_return_flight_directional_ids_and_bom_blr_isolation():
 
     ix415_in = next(f for f in inbound if f["flight_number"] == "IX-415")
     ix415_out = next(f for f in outbound if f["flight_number"] == "IX-415")
-    assert ix415_in["item_id"] == "FLI-BOM-BLR-IX415-20261216-AFT"
-    assert ix415_out["item_id"] == "FLI-BLR-BOM-IX415-20261216-AFT"
+    assert ix415_in["item_id"] == "FLI:BOM:BLR:2026-12-16:IX-415"
+    assert ix415_in["route_tag"] == "BOM:BLR:2026-12-16:IX-415"
+    assert ix415_out["item_id"] == "FLI:BLR:BOM:2026-12-16:IX-415"
+    assert ix415_out["route_tag"] == "BLR:BOM:2026-12-16:IX-415"
     assert ix415_in["item_id"] != ix415_out["item_id"]
+
+    # Direct get_item resolution parses FLI:BOM:BLR:2026-12-16:IX-415 strictly
+    resolved_in = get_item("FLI:BOM:BLR:2026-12-16:IX-415")
+    assert resolved_in is not None
+    assert resolved_in["origin_airport_code"] == "BOM"
+    assert resolved_in["destination_airport_code"] == "BLR"
+    assert resolved_in["route_tag"].startswith("BOM:BLR:")
+    assert resolved_in["route_tag"] == "BOM:BLR:2026-12-16:IX-415"
 
     # Strict directional lookup must reject reverse-direction item IDs
     assert (
         find_catalog_flight(
-            option_id="FLI-BLR-BOM-IX415-20261216-AFT",
+            option_id="FLI:BLR:BOM:2026-12-16:IX-415",
             destination="BLR",
             origin="BOM",
         )
@@ -317,7 +329,7 @@ def test_return_flight_directional_ids_and_bom_blr_isolation():
 
 @pytest.mark.asyncio
 async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
-    """Holding BOM -> BLR IX-415 on Dec 16 records origin=BOM, destination=BLR (never flipped BLR -> BOM)."""
+    """Holding BOM -> BLR IX-415 on Dec 16 records origin=BOM, destination=BLR, and route_tag=BOM:BLR:..."""
     import json
     from types import SimpleNamespace
     from backend.mcp_server import (
@@ -330,8 +342,7 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
     )
 
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
-    # Trip created with outbound destination="Mumbai"
-    await mcp_create_trip(ctx, "trip-bom-ret", "Mumbai", 10_000_000, "init-bom-ret")
+    await mcp_create_trip(ctx, "trip-bom-ret", "Mumbai", 15_000_000, "init-bom-ret")
 
     # Book outbound BLR -> BOM first (Dec 12)
     out_search = await mcp_search_top_three_options(
@@ -346,6 +357,7 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
     out_opt = out_search["options"][0]
     assert out_opt["origin_airport_code"] == "BLR"
     assert out_opt["destination_airport_code"] == "BOM"
+    assert out_opt["route_tag"].startswith("BLR:BOM:2026-12-12:")
     out_hold = await mcp_hold_option(
         ctx,
         trip_id="trip-bom-ret",
@@ -373,16 +385,18 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
         end_iso="2026-12-16T17:00:00+05:30",
     )
     assert all(
-        o["origin_airport_code"] == "BOM" and o["destination_airport_code"] == "BLR"
+        o["origin_airport_code"] == "BOM"
+        and o["destination_airport_code"] == "BLR"
+        and o["route_tag"].startswith("BOM:BLR:2026-12-16:")
         for o in ret_search["options"]
     )
     ix415_ret = next(
         f for f in get_flights("BLR", origin="BOM", departure_date="2026-12-16")
         if f["flight_number"] == "IX-415"
     )
-    assert ix415_ret["item_id"] == "FLI-BOM-BLR-IX415-20261216-AFT"
+    assert ix415_ret["item_id"] == "FLI:BOM:BLR:2026-12-16:IX-415"
 
-    # Even without optional origin/destination args, directional item_id preserves BOM -> BLR!
+    # 1. Hold via route-bound item_id (even without optional origin/destination args)
     ret_hold = await mcp_hold_option(
         ctx,
         trip_id="trip-bom-ret",
@@ -399,9 +413,30 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
     )
     assert ret_hold["origin_airport_code"] == "BOM"
     assert ret_hold["destination_airport_code"] == "BLR"
+    assert ret_hold["route_tag"].startswith("BOM:BLR:")
+    assert ret_hold["route_tag"] == "BOM:BLR:2026-12-16:IX-415"
     assert ret_hold["origin_airport"] == "BOM (Chhatrapati Shivaji)"
     assert ret_hold["destination_airport"] == "BLR (Kempegowda)"
     assert ret_hold["item"]["item_id"] != out_hold["item"]["item_id"]
+
+    # 2. Hold return flight via custom item_id without origin/destination args (prior outbound leg infers return BOM -> BLR)
+    ret_custom = await mcp_hold_option(
+        ctx,
+        trip_id="trip-bom-ret",
+        item_id="custom-ret-ix415",
+        category="FLIGHT",
+        title=ix415_ret["title"],
+        price_paise=ix415_ret["price_paise"],
+        cancel_fee_bps=ix415_ret["cancel_fee_bps"],
+        start_iso="2026-12-16T16:00:00+05:30",
+        end_iso="2026-12-16T17:50:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-bom-ret-custom",
+        expected_version=4,
+    )
+    assert ret_custom["origin_airport_code"] == "BOM"
+    assert ret_custom["destination_airport_code"] == "BLR"
+    assert ret_custom["route_tag"] == "BOM:BLR:2026-12-16:IX-415"
 
     state = await mcp_get_itinerary_and_ledger(ctx, "trip-bom-ret")
     by_id = {it["item_id"]: json.loads(it["metadata_json"]) for it in state["items"]}
@@ -409,3 +444,7 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
     assert by_id[out_opt["option_id"]]["destination_airport_code"] == "BOM"
     assert by_id[ix415_ret["item_id"]]["origin_airport_code"] == "BOM"
     assert by_id[ix415_ret["item_id"]]["destination_airport_code"] == "BLR"
+    assert by_id[ix415_ret["item_id"]]["route_tag"].startswith("BOM:BLR:")
+    assert by_id["custom-ret-ix415"]["origin_airport_code"] == "BOM"
+    assert by_id["custom-ret-ix415"]["destination_airport_code"] == "BLR"
+    assert by_id["custom-ret-ix415"]["route_tag"].startswith("BOM:BLR:")

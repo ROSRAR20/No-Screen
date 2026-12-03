@@ -20,6 +20,8 @@ from backend.catalog import (
     find_catalog_flight,
     format_flight_date_fields,
     get_activities,
+    get_item,
+    normalize_airport_code,
     normalize_category,
 )
 from backend.db import init_db, reset_demo_data as _reset_demo_data
@@ -262,6 +264,11 @@ async def search_top_three_options(
                     opt["arrival_airport_code"] = flight_item["arrival_airport_code"]
                     opt["arrival_airport_name"] = flight_item["arrival_airport_name"]
                     opt["display_name"] = flight_item["display_name"]
+                    opt["route_tag"] = (
+                        f"{flight_item['origin_airport_code']}:"
+                        f"{flight_item['destination_airport_code']}:"
+                        f"{dep_date_str}:{flight_item['flight_number']}"
+                    )
         elif cat_norm == "ACTIVITY":
             acts_by_id = {a["option_id"]: a for a in get_activities(destination)}
             for opt in payload.get("options", []):
@@ -336,7 +343,7 @@ async def hold_option(
     expected_version: Annotated[int, Field(description="Current trip itinerary_version for optimistic concurrency control.")],
     origin: Annotated[str | None, Field(description="Optional origin city or IATA code (e.g. 'BLR') from search_top_three_options.")] = None,
     destination: Annotated[str | None, Field(description="Optional destination city or IATA code (e.g. 'GOI', 'GOX', 'Goa') from search_top_three_options.")] = None,
-    option_id: Annotated[str | None, Field(description="Optional exact option_id from search_top_three_options (e.g. 'FLT-BLR-GOX-20261213-AI840').")] = None,
+    option_id: Annotated[str | None, Field(description="Optional exact option_id from search_top_three_options (e.g. 'FLI:BLR:GOX:2026-12-13:AI-840').")] = None,
 ) -> dict[str, Any]:
     """Place a temporary budget hold on an option (Step 1 of two-step booking).
 
@@ -366,16 +373,60 @@ async def hold_option(
             ) as cur:
                 pax_row = await cur.fetchone()
             pax_cnt = max(1, int(pax_row["cnt"])) if pax_row is not None else 1
-            flight_item = find_catalog_flight(
-                option_id=option_id or item_id,
-                title=title,
-                destination=destination or trip_dest,
-                origin=origin,
-                departure_date=start_iso.split("T", 1)[0],
-                price_paise=price_paise,
-                travelers_count=pax_cnt,
-            )
+            lookup_id = option_id or item_id
+            eff_origin = origin
+            eff_dest = destination or trip_dest
+            if lookup_id and lookup_id.strip().upper().startswith("FLI:"):
+                flight_item = get_item(lookup_id)
+                if flight_item is not None and (origin is not None or destination is not None):
+                    if origin is not None and flight_item["origin_airport_code"] != normalize_airport_code(origin):
+                        flight_item = None
+                    elif destination is not None:
+                        _, allowed_dests = (
+                            ("GOA", {"GOI", "GOX"})
+                            if normalize_airport_code(destination) == "GOA"
+                            else (normalize_airport_code(destination), {normalize_airport_code(destination)})
+                        )
+                        if flight_item["destination_airport_code"] not in allowed_dests:
+                            flight_item = None
+            else:
+                if eff_origin is None and destination is None and trip_dest is not None:
+                    import json as _json
+
+                    async with db.execute(
+                        "SELECT start_iso, metadata_json FROM itinerary_items "
+                        "WHERE trip_id = ? AND category = 'FLIGHT' "
+                        "AND status IN ('HELD', 'CONFIRMED', 'MODIFIED') ORDER BY start_iso ASC",
+                        (trip_id,),
+                    ) as cur:
+                        prior_flights = await cur.fetchall()
+                    trip_dest_code = normalize_airport_code(trip_dest)
+                    trip_dest_set = {"GOI", "GOX"} if trip_dest_code == "GOA" else {trip_dest_code}
+                    for pf in prior_flights:
+                        if str(pf["start_iso"]) < start_iso:
+                            pf_meta = _json.loads(pf["metadata_json"] or "{}")
+                            pf_orig = pf_meta.get("origin_airport_code")
+                            pf_dest = pf_meta.get("destination_airport_code")
+                            if pf_orig and pf_dest and pf_dest in trip_dest_set:
+                                eff_origin = pf_dest
+                                eff_dest = pf_orig
+                                break
+                flight_item = find_catalog_flight(
+                    option_id=lookup_id,
+                    title=title,
+                    destination=eff_dest,
+                    origin=eff_origin,
+                    departure_date=start_iso.split("T", 1)[0],
+                    price_paise=price_paise,
+                    travelers_count=pax_cnt,
+                )
             if flight_item:
+                eff_route_tag = (
+                    f"{flight_item['origin_airport_code']}:"
+                    f"{flight_item['destination_airport_code']}:"
+                    f"{start_iso.split('T', 1)[0]}:{flight_item['flight_number']}"
+                )
+                flight_item["route_tag"] = eff_route_tag
                 hold_metadata = {
                     "origin_airport_code": flight_item["origin_airport_code"],
                     "origin_airport": flight_item["origin_airport"],
@@ -386,7 +437,8 @@ async def hold_option(
                     "arrival_airport_code": flight_item["arrival_airport_code"],
                     "arrival_airport_name": flight_item["arrival_airport_name"],
                     "display_name": flight_item["display_name"],
-                    "route_seed": flight_item.get("route_seed"),
+                    "route_tag": eff_route_tag,
+                    "route_seed": eff_route_tag,
                 }
 
         res = await _hold_item(
@@ -428,6 +480,7 @@ async def hold_option(
             res["arrival_airport_code"] = flight_item["arrival_airport_code"]
             res["arrival_airport_name"] = flight_item["arrival_airport_name"]
             res["display_name"] = flight_item["display_name"]
+            res["route_tag"] = flight_item["route_tag"]
         return _sanitize_rupee_fields(res)
     except Exception as exc:
         _raise_tool_error(exc)
