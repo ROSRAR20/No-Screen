@@ -10,8 +10,8 @@ import html
 import json
 import logging
 import os
-import smtplib
-import socket
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -27,6 +27,9 @@ from backend.ledger import IdempotencyConflictError, LedgerError, _fetch_trip
 
 logger = logging.getLogger("hipb.emailer")
 _TOKEN_SECRET = os.getenv("HIPB_EMAIL_TOKEN_SECRET", "hipb-email-confirm-secret-2026").encode("utf-8")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
+SENDER_EMAIL = os.environ.get("HIPB_SENDER_EMAIL", "onboarding@resend.dev")
+_RESEND_API_URL = "https://api.resend.com/emails"
 
 _BLOCKED_EMAIL_DOMAINS = {
     "example.com",
@@ -367,33 +370,123 @@ def _build_receipt_bodies(
     return subject, text_body, html_body
 
 
-def _send_smtp_sync(gmail_addr: str, gmail_pass: str, msg: EmailMessage) -> dict[str, Any]:
-    """Run synchronous Gmail STARTTLS SMTP dispatch in a worker thread."""
-    server = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+def _dispatch_resend_sync(
+    url: str,
+    body_bytes: bytes,
+    headers: dict[str, str],
+) -> tuple[int, bytes]:
+    """Execute blocking urllib POST to Resend HTTPS API (port 443)."""
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+    raw_resp = urllib.request.urlopen(req, timeout=15)
     try:
-        ehlo_code, ehlo_msg = server.ehlo()
-        tls_code, tls_msg = server.starttls()
-        server.ehlo()
-        login_code, login_msg = server.login(gmail_addr, gmail_pass)
-        refused = server.send_message(msg)
+        if isinstance(getattr(raw_resp, "status", None), int):
+            status = int(raw_resp.status)
+            raw_body = raw_resp.read()
+        else:
+            with raw_resp as entered:
+                status = int(getattr(entered, "status", None) or entered.getcode())
+                raw_body = entered.read()
+        return status, raw_body
+    finally:
+        close_fn = getattr(raw_resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+async def _send_via_resend_https(
+    to_email: str,
+    subject: str,
+    html_body: str,
+    ics_content: str | None = None,
+) -> dict[str, Any]:
+    """Send confirmation email + optional base64 .ics attachment via Resend HTTPS API (port 443)."""
+    api_key = (
+        os.environ["RESEND_API_KEY"].strip()
+        if "RESEND_API_KEY" in os.environ
+        else RESEND_API_KEY.strip()
+    )
+    if not api_key:
+        logger.warning("[EMAIL] RESEND_API_KEY not configured. Falling back to MOCKED_SENT.")
+        return {
+            "delivery_status": "MOCKED_SENT",
+            "message_id": f"HIPB-MOCK-{uuid.uuid4().hex[:8]}",
+            "recipient": to_email,
+        }
+
+    sender = (
+        os.environ["HIPB_SENDER_EMAIL"].strip()
+        if "HIPB_SENDER_EMAIL" in os.environ
+        else SENDER_EMAIL.strip()
+    ) or "onboarding@resend.dev"
+    from_header = sender if "<" in sender else f"Hear It, Pick It, Book It <{sender}>"
+
+    payload: dict[str, Any] = {
+        "from": from_header,
+        "to": [to_email],
+        "subject": subject,
+        "html": html_body,
+    }
+    if ics_content:
+        payload["attachments"] = [
+            {
+                "filename": "trip_itinerary.ics",
+                "content": base64.b64encode(ics_content.encode("utf-8")).decode("ascii"),
+            }
+        ]
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "hear-it-pick-it-book-it/1.0",
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+
+    try:
+        status_code, raw_body = await asyncio.to_thread(
+            _dispatch_resend_sync,
+            _RESEND_API_URL,
+            body_bytes,
+            headers,
+        )
+    except urllib.error.HTTPError as err:
+        err_detail = str(err)
         try:
-            noop_code, noop_msg = server.noop()
-            server.quit()
-        except Exception as cleanup_exc:
-            logger.warning("Post-send SMTP cleanup/logging warning: %s", cleanup_exc)
-            noop_code, noop_msg = None, None
-    except Exception:
-        try:
-            server.close()
+            body_raw = err.read()
+            if body_raw:
+                err_text = body_raw.decode("utf-8", errors="replace").strip()
+                if err_text:
+                    err_detail = f"{err_detail} - {err_text}"
         except Exception:
             pass
-        raise
+        logger.warning("[EMAIL] Resend API error: %s", err_detail)
+        return {
+            "delivery_status": "FAILED",
+            "error": err_detail,
+            "recipient": to_email,
+        }
+    except urllib.error.URLError as err:
+        err_detail = str(err)
+        logger.warning("[EMAIL] Resend API error: %s", err_detail)
+        return {
+            "delivery_status": "FAILED",
+            "error": err_detail,
+            "recipient": to_email,
+        }
+
+    if status_code in (200, 201):
+        parsed = json.loads(raw_body.decode("utf-8") or "{}")
+        return {
+            "delivery_status": "DELIVERED",
+            "message_id": parsed.get("id"),
+            "recipient": to_email,
+        }
+
+    err_detail = f"HTTP {status_code}: {raw_body.decode('utf-8', errors='replace')}"
+    logger.warning("[EMAIL] Resend API error: %s", err_detail)
     return {
-        "ehlo": (ehlo_code, ehlo_msg),
-        "starttls": (tls_code, tls_msg),
-        "login": (login_code, login_msg),
-        "refused": refused,
-        "noop": (noop_code, noop_msg),
+        "delivery_status": "FAILED",
+        "error": err_detail,
+        "recipient": to_email,
     }
 
 
@@ -405,9 +498,9 @@ def _mocked_sent_fallback(
     ics_content: str,
     reason: str | None = None,
 ) -> tuple[str, str]:
-    """Log rendered confirmation receipt + ICS and mint a simulated HIPB-MSG ID."""
+    """Log rendered confirmation receipt + ICS and mint a simulated HIPB-MOCK ID."""
     logger.warning(
-        "[EMAIL] SMTP egress blocked; dumping rendered confirmation and .ics payload to logs. "
+        "[EMAIL] Resend delivery mocked; dumping rendered confirmation and .ics payload to logs. "
         "trip_id=%s recipient=%s reason=%s\n--- TEXT RECEIPT ---\n%s\n--- ICS ---\n%s",
         trip_id,
         recipient_email,
@@ -417,10 +510,10 @@ def _mocked_sent_fallback(
     )
     digest = (
         hashlib.sha256(f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8"))
-        .hexdigest()[:12]
+        .hexdigest()[:8]
         .upper()
     )
-    return f"HIPB-MSG-{digest}", "MOCKED_SENT"
+    return f"HIPB-MOCK-{digest}", "MOCKED_SENT"
 
 
 async def send_confirmation_email(
@@ -465,13 +558,13 @@ async def send_confirmation_email(
         existing_dict = dict(existing)
         msg_id_val = str(existing_dict.get("provider_message_id") or "")
         is_dry = msg_id_val.startswith("<mock-")
-        is_mocked_sent = msg_id_val.startswith("HIPB-MSG-")
+        is_mocked_sent = msg_id_val.startswith(("HIPB-MSG-", "HIPB-MOCK-"))
         if is_mocked_sent:
             replay_status = "MOCKED_SENT"
         elif dry_run or is_dry:
             replay_status = "DRY_RUN"
         else:
-            replay_status = "LIVE_SENT"
+            replay_status = "DELIVERED"
         replay_payload = {
             **existing_dict,
             "subject": subject,
@@ -486,15 +579,18 @@ async def send_confirmation_email(
             replay_payload["rendered_receipt"] = text_body
             replay_payload["ics_calendar"] = ics_content
             replay_payload["notice"] = (
-                "SMTP port 587 blocked by cloud host; full receipt delivered in-session."
+                "Email API mocked; full receipt delivered in-session."
             )
         return replay_payload
 
-    gmail_addr = os.getenv("GMAIL_ADDRESS", "").strip()
-    gmail_pass = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+    resend_key = (
+        os.environ["RESEND_API_KEY"].strip()
+        if "RESEND_API_KEY" in os.environ
+        else RESEND_API_KEY.strip()
+    )
     mock_email_env = os.getenv("HIPB_MOCK_EMAIL", "").strip() == "1"
-    use_dry_run = dry_run or (not mock_email_env and not (gmail_addr and gmail_pass))
-    smtp_error_str: str | None = None
+    use_dry_run = dry_run or (not mock_email_env and not resend_key)
+    api_error_str: str | None = None
 
     if use_dry_run:
         digest = hashlib.sha256(
@@ -512,37 +608,15 @@ async def send_confirmation_email(
         )
         use_dry_run = True
     else:
-        msg_id = f"<{uuid.uuid4().hex}@hipb.local>"
-        msg = build_confirmation_email_message(
-            sender_email=gmail_addr,
-            recipient_email=recipient_email,
+        dispatch = await _send_via_resend_https(
+            to_email=recipient_email,
             subject=subject,
-            text_body=text_body,
             html_body=html_body,
             ics_content=ics_content,
-            message_id=msg_id,
         )
-
-        try:
-            smtp_meta = await asyncio.to_thread(_send_smtp_sync, gmail_addr, gmail_pass, msg)
-        except (OSError, socket.error) as exc:
-            smtp_error_str = str(exc)
-            provider_message_id, delivery_status = _mocked_sent_fallback(
-                trip_id=trip_id,
-                recipient_email=recipient_email,
-                idempotency_key=idempotency_key,
-                text_body=text_body,
-                ics_content=ics_content,
-                reason=smtp_error_str,
-            )
-            use_dry_run = True
-        except smtplib.SMTPException as exc:
-            logger.error(
-                "SMTP live send FAILED trip_id=%s recipient=%s error=%s",
-                trip_id,
-                recipient_email,
-                exc,
-            )
+        delivery_status = str(dispatch["delivery_status"])
+        if delivery_status == "FAILED":
+            api_error_str = str(dispatch.get("error") or "Unknown Resend API error")
             return {
                 "receipt_id": receipt_id,
                 "trip_id": trip_id,
@@ -553,34 +627,25 @@ async def send_confirmation_email(
                 "text_body": text_body,
                 "html_body": html_body,
                 "ics_content": ics_content,
+                "rendered_receipt": text_body,
+                "ics_calendar": ics_content,
+                "notice": f"Resend email dispatch failed ({api_error_str}); full receipt delivered in-session.",
                 "dry_run": False,
                 "delivery_status": "FAILED",
-                "smtp_error": str(exc),
+                "smtp_error": api_error_str,
             }
-        else:
-            ehlo_code, ehlo_msg = smtp_meta["ehlo"]
-            tls_code, tls_msg = smtp_meta["starttls"]
-            login_code, login_msg = smtp_meta["login"]
-            refused = smtp_meta["refused"]
-            noop_code, noop_msg = smtp_meta["noop"]
-            logger.info(
-                "SMTP live send trip_id=%s recipient=%s message_id=%s "
-                "ehlo=(%s, %r) starttls=(%s, %r) login=(%s, %r) refused=%s noop=(%s, %r)",
-                trip_id,
-                recipient_email,
-                msg_id,
-                ehlo_code,
-                ehlo_msg,
-                tls_code,
-                tls_msg,
-                login_code,
-                login_msg,
-                refused,
-                noop_code,
-                noop_msg,
-            )
-            provider_message_id = msg_id
-            delivery_status = "LIVE_SENT"
+        if delivery_status == "MOCKED_SENT":
+            use_dry_run = True
+        provider_message_id = str(
+            dispatch.get("message_id") or f"<{uuid.uuid4().hex}@hipb.local>"
+        )
+        logger.info(
+            "Resend HTTPS email dispatch trip_id=%s recipient=%s message_id=%s status=%s",
+            trip_id,
+            recipient_email,
+            provider_message_id,
+            delivery_status,
+        )
 
     sent_at = datetime.now(timezone.utc).isoformat()
     async with begin_immediate(db):
@@ -606,12 +671,12 @@ async def send_confirmation_email(
         "ics_content": ics_content,
         "dry_run": use_dry_run,
         "delivery_status": delivery_status,
-        "smtp_error": smtp_error_str,
+        "smtp_error": api_error_str,
     }
     if delivery_status == "MOCKED_SENT":
         result_payload["rendered_receipt"] = text_body
         result_payload["ics_calendar"] = ics_content
         result_payload["notice"] = (
-            "SMTP port 587 blocked by cloud host; full receipt delivered in-session."
+            "Email API mocked; full receipt delivered in-session."
         )
     return result_payload
