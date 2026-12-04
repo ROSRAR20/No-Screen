@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from backend.catalog import get_catalog_options, normalize_category
 from backend.db import begin_immediate
-from backend.ledger import format_rupees_decimal, get_category_budgets, get_ledger_summary
+from backend.ledger import _fetch_trip, format_rupees_decimal, get_category_budgets, get_ledger_summary
 
 logger = logging.getLogger("hipb.decision")
 
@@ -120,6 +120,7 @@ async def record_rejection_note(
     raw_quote: str,
 ) -> dict[str, Any]:
     """Persist a user preference/rejection constraint into rejection_notes."""
+    await _fetch_trip(db, trip_id)
     if constraint_type not in SUPPORTED_CONSTRAINT_TYPES:
         raise ValueError(f"Invalid constraint_type: {constraint_type}")
     if operator not in SUPPORTED_OPERATORS:

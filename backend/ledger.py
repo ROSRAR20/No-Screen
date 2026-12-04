@@ -58,6 +58,8 @@ def _mint_pnr(trip_id: str, item_id: str, category: str) -> str:
 
 
 async def _fetch_trip(db: aiosqlite.Connection, trip_id: str) -> dict[str, Any]:
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        raise LedgerError("trip_id must be a non-empty string")
     async with db.execute(
         "SELECT trip_id, destination, budget_paise, itinerary_version, created_at "
         "FROM trips WHERE trip_id = ?",
@@ -70,6 +72,10 @@ async def _fetch_trip(db: aiosqlite.Connection, trip_id: str) -> dict[str, Any]:
 
 
 async def _fetch_item(db: aiosqlite.Connection, trip_id: str, item_id: str) -> dict[str, Any]:
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        raise LedgerError("trip_id must be a non-empty string")
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise LedgerError("item_id must be a non-empty string")
     async with db.execute(
         "SELECT item_id, trip_id, category, title, status, price_paise, "
         "cancel_fee_bps, start_iso, end_iso, pnr, hold_expires_at, metadata_json "
@@ -229,6 +235,12 @@ async def create_trip(
     idempotency_key: str,
 ) -> dict[str, Any]:
     """Create a new trip and record its initial BUDGET_INIT ledger entry."""
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        raise LedgerError("trip_id must be a non-empty string")
+    if not isinstance(destination, str) or not destination.strip():
+        raise LedgerError("destination must be a non-empty string")
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise LedgerError("idempotency_key must be a non-empty string")
     if budget_paise < 0:
         raise LedgerError("budget_paise must be non-negative")
 
@@ -306,6 +318,12 @@ async def hold_item(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Place a temporary hold on an itinerary item if budget and version allow."""
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        raise LedgerError("trip_id must be a non-empty string")
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise LedgerError("item_id must be a non-empty string")
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise LedgerError("idempotency_key must be a non-empty string")
     if price_paise < 0:
         raise LedgerError("price_paise must be non-negative")
 
@@ -324,6 +342,15 @@ async def hold_item(
         )
         if not already_exists:
             trip = await _fetch_trip(db, trip_id)
+            async with db.execute(
+                "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
+                (item_id,),
+            ) as cur:
+                owner_row = await cur.fetchone()
+            if owner_row is not None and owner_row["trip_id"] != trip_id:
+                raise LedgerError(
+                    "Item ID is already associated with another trip; choose a distinct item_id."
+                )
             async with db.execute(
                 "SELECT item_id, title, status, price_paise, hold_expires_at "
                 "FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
@@ -464,8 +491,8 @@ async def commit_hold(
                 expires_at = item["hold_expires_at"]
                 if expires_at is None or now_dt >= datetime.fromisoformat(expires_at):
                     await db.execute(
-                        "UPDATE itinerary_items SET status = 'EXPIRED' WHERE item_id = ?",
-                        (item_id,),
+                        "UPDATE itinerary_items SET status = 'EXPIRED' WHERE item_id = ? AND trip_id = ?",
+                        (item_id, trip_id),
                     )
                     await db.execute(
                         "INSERT INTO ledger_entries "
@@ -486,8 +513,8 @@ async def commit_hold(
                 else:
                     pnr = _mint_pnr(trip_id, item_id, item["category"])
                     await db.execute(
-                        "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ?",
-                        (pnr, item_id),
+                        "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ? AND trip_id = ?",
+                        (pnr, item_id, trip_id),
                     )
                     await db.execute(
                         "INSERT INTO ledger_entries "
@@ -570,8 +597,8 @@ async def cancel_item(
             fee_paise = (price_paise * cancel_fee_bps + 5000) // 10000
 
             await db.execute(
-                "UPDATE itinerary_items SET status = 'CANCELLED' WHERE item_id = ?",
-                (item_id,),
+                "UPDATE itinerary_items SET status = 'CANCELLED' WHERE item_id = ? AND trip_id = ?",
+                (item_id, trip_id),
             )
             await db.execute(
                 "INSERT INTO ledger_entries "

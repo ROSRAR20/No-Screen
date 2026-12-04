@@ -264,12 +264,19 @@ async def apply_itinerary_change(
     change_fee_bps: int | None = None,
 ) -> dict[str, Any]:
     """Atomically apply a previewed itinerary change and post ledger deltas."""
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise LedgerError("idempotency_key must be a non-empty string")
     now_iso = _utc_now().isoformat()
 
     async with begin_immediate(db):
+        change_keys = (
+            f"{idempotency_key}:MODIFY_DEBIT",
+            f"{idempotency_key}:MODIFY_REFUND",
+            f"{idempotency_key}:CANCEL_FEE",
+        )
         async with db.execute(
-            "SELECT trip_id, item_id FROM ledger_entries WHERE idempotency_key LIKE ?",
-            (f"{idempotency_key}:%",),
+            "SELECT trip_id, item_id FROM ledger_entries WHERE idempotency_key IN (?, ?, ?)",
+            change_keys,
         ) as cur:
             existing_rows = await cur.fetchall()
 
@@ -368,8 +375,8 @@ async def apply_itinerary_change(
             await db.execute(
                 "UPDATE itinerary_items "
                 "SET status = 'MODIFIED', start_iso = ?, end_iso = ?, price_paise = ?, title = ? "
-                "WHERE item_id = ?",
-                (eff_start_iso, eff_end_iso, eff_price_paise, eff_title, item_id),
+                "WHERE item_id = ? AND trip_id = ?",
+                (eff_start_iso, eff_end_iso, eff_price_paise, eff_title, item_id, trip_id),
             )
             await db.execute(
                 "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",

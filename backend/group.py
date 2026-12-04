@@ -70,7 +70,9 @@ async def add_travelers(
 
     async with begin_immediate(db):
         for t in travelers:
-            tid = str(t["traveler_id"])
+            tid = str(t["traveler_id"]).strip()
+            if not tid:
+                raise LedgerError("traveler_id must be a non-empty string")
             name = str(t["name"])
             email = str(t["email"])
             weight = int(t.get("split_weight", 1))
@@ -85,6 +87,16 @@ async def add_travelers(
             else:
                 prefs_json = prefs if isinstance(prefs, str) else json.dumps(prefs)
 
+            async with db.execute(
+                "SELECT trip_id FROM travelers WHERE traveler_id = ?",
+                (tid,),
+            ) as cur:
+                existing_traveler = await cur.fetchone()
+            if existing_traveler is not None and existing_traveler["trip_id"] != trip_id:
+                raise LedgerError(
+                    "traveler_id is already associated with another trip; choose a distinct traveler_id."
+                )
+
             await db.execute(
                 """
                 INSERT INTO travelers (
@@ -93,7 +105,6 @@ async def add_travelers(
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(traveler_id) DO UPDATE SET
-                    trip_id = excluded.trip_id,
                     name = excluded.name,
                     email = excluded.email,
                     split_weight = excluded.split_weight,
@@ -105,6 +116,7 @@ async def add_travelers(
                         WHEN excluded.preferences_json = '{}' THEN travelers.preferences_json
                         ELSE excluded.preferences_json
                     END
+                WHERE travelers.trip_id = excluded.trip_id
                 """,
                 (tid, trip_id, name, email, weight, max_cap_val, prefs_json),
             )
@@ -152,6 +164,9 @@ async def set_item_participants(
     exclude_traveler_names: list[str] | None = None,
 ) -> list[str]:
     """Replace item_participants for an item via traveler_ids or exclude_traveler_names."""
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise LedgerError("item_id must be a non-empty string")
+
     async with begin_immediate(db):
         async with db.execute(
             "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
@@ -163,9 +178,15 @@ async def set_item_participants(
 
         trip_id = row["trip_id"]
         trip_travelers = await _fetch_travelers(db, trip_id)
+        valid_traveler_ids = {t["traveler_id"] for t in trip_travelers}
 
         if traveler_ids is not None:
             deduped = list(dict.fromkeys(str(tid) for tid in traveler_ids))
+            invalid_ids = [tid for tid in deduped if tid not in valid_traveler_ids]
+            if invalid_ids:
+                raise LedgerError(
+                    f"Traveler ID(s) do not belong to trip {trip_id}: {', '.join(invalid_ids)}"
+                )
         elif exclude_traveler_names:
             excluded_ids: set[str] = set()
             for raw_name in exclude_traveler_names:

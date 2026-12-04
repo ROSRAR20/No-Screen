@@ -10,6 +10,8 @@ import html
 import json
 import logging
 import os
+import re
+import secrets
 import socket
 import urllib.error
 import urllib.request
@@ -27,10 +29,37 @@ from backend.itinerary import get_itinerary_and_ledger
 from backend.ledger import IdempotencyConflictError, LedgerError, _fetch_trip
 
 logger = logging.getLogger("hipb.emailer")
-_TOKEN_SECRET = os.getenv("HIPB_EMAIL_TOKEN_SECRET", "hipb-email-confirm-secret-2026").encode("utf-8")
+_env_token_secret = os.getenv("HIPB_EMAIL_TOKEN_SECRET", "").strip()
+_TOKEN_SECRET = (
+    _env_token_secret.encode("utf-8")
+    if _env_token_secret
+    else secrets.token_bytes(32)
+)
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 SENDER_EMAIL = os.environ.get("HIPB_SENDER_EMAIL", "onboarding@resend.dev")
 _RESEND_API_URL = "https://api.resend.com/emails"
+
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(bearer\s+[A-Za-z0-9._\-]+|\b(?:re|gsk|sk|rk|pk|lk|whsec)_[A-Za-z0-9_\-]{6,}|\bsk-[A-Za-z0-9_\-]{6,}|\bAIza[0-9A-Za-z\-_]{10,})"
+)
+_FILE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\(?:[^\\/:*?\"<>|\r\n\s]+\\)*[^\\/:*?\"<>|\r\n\s]*|/(?:Users|home|app|tmp|var|etc|opt|srv|root)/[^\s'\",;)]+)"
+)
+
+
+def _mask_email(email: str) -> str:
+    cleaned = (email or "").strip()
+    if "@" not in cleaned:
+        return "***"
+    local, domain = cleaned.rsplit("@", 1)
+    masked_local = "*" if len(local) <= 1 else f"{local[0]}***"
+    return f"{masked_local}@{domain}"
+
+
+def _redact_error_text(text: str) -> str:
+    redacted = _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", str(text))
+    redacted = _FILE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+    return redacted
 
 _BLOCKED_EMAIL_DOMAINS = {
     "example.com",
@@ -111,7 +140,7 @@ def verify_confirmation_token(trip_id: str, confirmation_token: str) -> str:
 
     if payload.get("trip_id") != trip_id:
         raise LedgerError(
-            f"confirmation_token belongs to trip {payload.get('trip_id')!r}, not {trip_id!r}."
+            f"confirmation_token does not belong to trip {trip_id!r}."
         )
     return _validate_recipient_email(str(payload.get("recipient_email", "")))
 
@@ -482,30 +511,31 @@ async def _send_via_resend_https(
                 "[EMAIL] Resend sandbox restriction: destination email not verified. Delivering rendered confirmation in-session."
             )
             return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
-        logger.warning("[EMAIL] Resend API error: %s", err_detail)
+        safe_err_detail = _redact_error_text(err_detail)
+        logger.warning("[EMAIL] Resend API error: %s", safe_err_detail)
         return {
             "delivery_status": "FAILED",
-            "error": err_detail,
+            "error": safe_err_detail,
             "recipient": to_email,
         }
     except urllib.error.URLError as err:
         if isinstance(getattr(err, "reason", None), (OSError, socket.error)):
             logger.warning(
                 "[EMAIL] Network socket blocked (%s); delivering rendered confirmation in-session.",
-                err.reason,
+                _redact_error_text(str(err.reason)),
             )
             return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
-        err_detail = str(err)
-        logger.warning("[EMAIL] Resend API error: %s", err_detail)
+        safe_err_detail = _redact_error_text(str(err))
+        logger.warning("[EMAIL] Resend API error: %s", safe_err_detail)
         return {
             "delivery_status": "FAILED",
-            "error": err_detail,
+            "error": safe_err_detail,
             "recipient": to_email,
         }
     except (OSError, socket.error) as err:
         logger.warning(
             "[EMAIL] Network/socket unreachable (%s); delivering rendered confirmation in-session.",
-            err,
+            _redact_error_text(str(err)),
         )
         return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
 
@@ -524,11 +554,11 @@ async def _send_via_resend_https(
         )
         return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
 
-    err_detail = f"HTTP {status_code}: {body_text}"
-    logger.warning("[EMAIL] Resend API error: %s", err_detail)
+    safe_err_detail = _redact_error_text(f"HTTP {status_code}: {body_text}")
+    logger.warning("[EMAIL] Resend API error: %s", safe_err_detail)
     return {
         "delivery_status": "FAILED",
-        "error": err_detail,
+        "error": safe_err_detail,
         "recipient": to_email,
     }
 
@@ -541,15 +571,15 @@ def _mocked_sent_fallback(
     ics_content: str,
     reason: str | None = None,
 ) -> tuple[str, str]:
-    """Log rendered confirmation receipt + ICS and mint a simulated HIPB-MOCK ID."""
+    """Generate a simulated HIPB-MOCK ID without logging raw email PII or receipt contents."""
     logger.warning(
-        "[EMAIL] Resend delivery mocked; dumping rendered confirmation and .ics payload to logs. "
-        "trip_id=%s recipient=%s reason=%s\n--- TEXT RECEIPT ---\n%s\n--- ICS ---\n%s",
+        "[EMAIL] Resend delivery mocked; confirmation rendered in-session without logging PII. "
+        "trip_id=%s recipient=%s reason=%s receipt_chars=%d ics_chars=%d",
         trip_id,
-        recipient_email,
+        _mask_email(recipient_email),
         reason or "HIPB_MOCK_EMAIL=1",
-        text_body,
-        ics_content,
+        len(text_body),
+        len(ics_content),
     )
     digest = (
         hashlib.sha256(f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8"))
@@ -701,7 +731,7 @@ async def send_confirmation_email(
         logger.info(
             "Resend HTTPS email dispatch trip_id=%s recipient=%s message_id=%s status=%s",
             trip_id,
-            recipient_email,
+            _mask_email(recipient_email),
             provider_message_id,
             delivery_status,
         )

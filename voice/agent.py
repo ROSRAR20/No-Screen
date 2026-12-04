@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 
 from dotenv import load_dotenv
@@ -15,6 +16,15 @@ from voice.prompts import DEEPGRAM_KEYTERMS, SYSTEM_PROMPT
 load_dotenv()
 
 logger = logging.getLogger("hipb.voice_agent")
+
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
+_SECRET_RE = re.compile(r"(?i)(bearer\s+[A-Za-z0-9._\-]+|\b(?:re|gsk|sk|rk|pk|lk|AIza)[A-Za-z0-9_\-]{6,})")
+
+
+def _redact_transcript_pii(text: str) -> str:
+    redacted = _EMAIL_RE.sub(r"\1***@\2", str(text))
+    redacted = _SECRET_RE.sub("[REDACTED_SECRET]", redacted)
+    return redacted
 
 DEFAULT_GROQ_MODELS = (
     "openai/gpt-oss-120b",
@@ -119,7 +129,12 @@ async def entrypoint(ctx: JobContext) -> None:
     @session.on("user_input_transcribed")
     def _on_user_input_transcribed(ev) -> None:
         if getattr(ev, "is_final", False):
-            logger.info("[USER HEARD]: %s", getattr(ev, "transcript", ""))
+            raw_transcript = getattr(ev, "transcript", "")
+            logger.info(
+                "[USER HEARD] len=%d text=%s",
+                len(str(raw_transcript)),
+                _redact_transcript_pii(str(raw_transcript)),
+            )
 
     @session.on("conversation_item_added")
     def _on_conversation_item_added(ev) -> None:

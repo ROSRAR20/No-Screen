@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -132,38 +133,79 @@ def _get_db(ctx: Context) -> aiosqlite.Connection:
     return ctx.request_context.lifespan_context.db
 
 
+logger = logging.getLogger("hipb.mcp_server")
+
+_SENSITIVE_TOKEN_RE = re.compile(
+    r"(?i)("
+    r"bearer\s+[A-Za-z0-9._\-]+"
+    r"|\b(?:re|gsk|sk|rk|pk|lk|whsec)_[A-Za-z0-9_\-]{6,}"
+    r"|\bsk-[A-Za-z0-9_\-]{6,}"
+    r"|\bAIza[0-9A-Za-z\-_]{10,}"
+    r"|\b(?:RESEND_API_KEY|GROQ_API_KEY|LIVEKIT_API_SECRET|HIPB_EMAIL_TOKEN_SECRET)\s*=\s*\S+"
+    r")"
+)
+_SENSITIVE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\(?:[^\\/:*?\"<>|\r\n\s]+\\)*[^\\/:*?\"<>|\r\n\s]*"
+    r"|/(?:Users|home|app|tmp|var|etc|opt|srv|root)/[^\s'\",;)]+"
+    r"|\b[^\s'\",;)]+\.(?:db|sqlite|sqlite3)\b)"
+)
+
+
+def _redact_sensitive_text(text: str) -> str:
+    redacted = _SENSITIVE_TOKEN_RE.sub("[REDACTED_SECRET]", str(text))
+    redacted = _SENSITIVE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+    return redacted
+
+
 def _raise_tool_error(exc: Exception) -> None:
     if isinstance(exc, BudgetExceededError):
         extra = f" Shortfall: {exc.shortfall_paise} paise." if exc.shortfall_paise is not None else ""
-        raise ToolError(f"Budget exceeded: {exc}.{extra}") from exc
+        raise ToolError(f"Budget exceeded: {_redact_sensitive_text(str(exc))}.{extra}") from exc
     if isinstance(exc, StaleVersionError):
         raise ToolError(
-            f"Stale itinerary version: {exc}. Call get_itinerary_and_ledger to get the latest itinerary_version and retry."
+            f"Stale itinerary version: {_redact_sensitive_text(str(exc))}. Call get_itinerary_and_ledger to get the latest itinerary_version and retry."
         ) from exc
     if isinstance(exc, HoldExpiredError):
         raise ToolError(
-            f"Hold expired: {exc}. Call search_top_three_options and hold_option to place a new hold."
+            f"Hold expired: {_redact_sensitive_text(str(exc))}. Call search_top_three_options and hold_option to place a new hold."
         ) from exc
     if isinstance(exc, NoFeasibleOptionsError):
-        reasons = "; ".join(exc.dropped_reasons) if exc.dropped_reasons else "constraints matched zero options"
+        reasons = (
+            "; ".join(_redact_sensitive_text(r) for r in exc.dropped_reasons)
+            if exc.dropped_reasons
+            else "constraints matched zero options"
+        )
         shortfall = (
             f" Budget shortfall: {exc.shortfall_paise} paise."
             if exc.shortfall_paise is not None
             else ""
         )
         raise ToolError(
-            f"No feasible options found (screened {exc.screened_count}): {exc}. "
+            f"No feasible options found (screened {exc.screened_count}): {_redact_sensitive_text(str(exc))}. "
             f"Reasons: {reasons}.{shortfall}"
         ) from exc
     if isinstance(exc, IdempotencyConflictError):
-        raise ToolError(f"Idempotency conflict: {exc}. Use a fresh idempotency_key for a new operation.") from exc
+        raise ToolError(
+            f"Idempotency conflict: {_redact_sensitive_text(str(exc))}. Use a fresh idempotency_key for a new operation."
+        ) from exc
     if isinstance(exc, LedgerError):
-        raise ToolError(f"Booking/ledger error: {exc}") from exc
+        raise ToolError(f"Booking/ledger error: {_redact_sensitive_text(str(exc))}") from exc
     if isinstance(exc, ValueError):
-        raise ToolError(f"Invalid input: {exc}") from exc
+        raise ToolError(f"Invalid input: {_redact_sensitive_text(str(exc))}") from exc
     if isinstance(exc, sqlite3.IntegrityError):
-        raise ToolError(f"Database constraint error: {exc}") from exc
-    raise ToolError(f"Unexpected error: {exc}") from exc
+        logger.warning("Database constraint error: %s", _redact_sensitive_text(str(exc)))
+        raise ToolError(
+            "Database constraint error: request violates a data integrity or trip-scoping rule."
+        ) from exc
+    if isinstance(exc, sqlite3.Error):
+        logger.error("Database internal error: %s", _redact_sensitive_text(str(exc)))
+        raise ToolError("Internal database error while processing the request.") from exc
+    logger.exception(
+        "Unexpected MCP tool error (%s): %s",
+        type(exc).__name__,
+        _redact_sensitive_text(str(exc)),
+    )
+    raise ToolError("Unexpected internal error while processing the request.") from exc
 
 
 @mcp.tool(
@@ -824,6 +866,8 @@ async def send_confirmation_email(
 ) -> dict[str, Any]:
     """Step 2 of 2-step email confirmation: verify confirmation_token and send the live receipt via Gmail SMTP (port 587 STARTTLS)."""
     try:
+        if idempotency_key is not None and not str(idempotency_key).strip():
+            raise ValueError("idempotency_key must be non-empty when provided")
         recipient_email = _verify_confirmation_token(trip_id, confirmation_token)
         eff_key = idempotency_key or confirmation_token
         return await _send_confirmation_email(
