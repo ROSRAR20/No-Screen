@@ -448,3 +448,58 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
     assert by_id["custom-ret-ix415"]["origin_airport_code"] == "BOM"
     assert by_id["custom-ret-ix415"]["destination_airport_code"] == "BLR"
     assert by_id["custom-ret-ix415"]["route_tag"].startswith("BOM:BLR:")
+
+
+@pytest.mark.asyncio
+async def test_mcp_search_and_hold_bom_blr_balanced_and_convenience_plus_goa_airports(db):
+    """Holding balanced/convenience from BOM->BLR on 2026-12-16 keeps BOM->BLR and differentiates GOI vs GOX."""
+    from types import SimpleNamespace
+    from backend.mcp_server import (
+        AppContext,
+        create_trip as mcp_create_trip,
+        hold_option as mcp_hold_option,
+        search_top_three_options as mcp_search_top_three_options,
+    )
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-bom-r3", "Mumbai", 15_000_000, "init-bom-r3")
+
+    ret_res = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-bom-r3",
+        category="FLIGHT",
+        destination="BLR",
+        origin="BOM",
+        start_iso="2026-12-16T00:00:00+05:30",
+        end_iso="2026-12-16T23:59:00+05:30",
+    )
+    assert len(ret_res["options"]) == 3
+    for idx, arch in enumerate(("balanced", "convenience"), start=1):
+        picked = next(o for o in ret_res["options"] if o["archetype"] == arch)
+        assert picked["origin_airport_code"] == "BOM"
+        assert picked["destination_airport_code"] == "BLR"
+        held = await mcp_hold_option(
+            ctx,
+            trip_id="trip-bom-r3",
+            item_id=picked["option_id"],
+            category="FLIGHT",
+            title=picked["title"],
+            price_paise=picked["total_price_paise"],
+            cancel_fee_bps=picked["cancel_fee_bps"],
+            start_iso="2026-12-16T14:40:00+05:30",
+            end_iso="2026-12-16T16:20:00+05:30",
+            ttl_seconds=300,
+            idempotency_key=f"hold-bom-r3-{arch}",
+            expected_version=idx,
+        )
+        assert held["origin_airport_code"] == "BOM"
+        assert held["destination_airport_code"] == "BLR"
+        assert held["item"]["metadata"]["origin_airport_code"] == "BOM"
+        assert held["item"]["metadata"]["destination_airport_code"] == "BLR"
+
+    # Explicit differentiation between GOI (Dabolim - South Goa) and GOX (Mopa - North Goa)
+    goi = get_flights("GOI", origin="BLR")[0]
+    gox = get_flights("GOX", origin="BLR")[0]
+    assert goi["destination_airport"] == "GOI (Dabolim - South Goa)"
+    assert gox["destination_airport"] == "GOX (Mopa - North Goa)"
+    assert goi["item_id"] != gox["item_id"]

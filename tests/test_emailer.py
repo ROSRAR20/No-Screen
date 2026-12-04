@@ -136,3 +136,103 @@ async def test_resend_email_http_error(caplog):
     assert res_url["delivery_status"] == "FAILED"
     assert "DNS lookup failed" in res_url["error"]
     assert "[EMAIL] Resend API error:" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_email_network_unreachable_and_sandbox_rendered_in_session(tmp_path):
+    """OSError(101, Network is unreachable) and HTTP 403 sandbox errors return RENDERED_IN_SESSION."""
+    from types import SimpleNamespace
+    from backend.db import init_db
+    from backend.ledger import commit_hold, create_trip, hold_item
+    from backend.mcp_server import (
+        AppContext,
+        prepare_confirmation_email as mcp_prepare_confirmation_email,
+        send_confirmation_email as mcp_send_confirmation_email,
+    )
+
+    ics_sample = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+    # 1. Direct _send_via_resend_https under OSError(101, 'Network is unreachable')
+    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345"}):
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=OSError(101, "Network is unreachable"),
+        ):
+            direct_res = await _send_via_resend_https(
+                to_email="alden@gmail.com",
+                subject="Trip Receipt",
+                html_body="<p>Receipt</p>",
+                ics_content=ics_sample,
+                rendered_text="Formatted Itinerary Receipt",
+            )
+    assert direct_res == {
+        "delivery_status": "RENDERED_IN_SESSION",
+        "recipient": "alden@gmail.com",
+        "notice": "Outbound SMTP port blocked by host; full receipt delivered in-session.",
+        "rendered_receipt": "Formatted Itinerary Receipt",
+        "ics_calendar": ics_sample,
+    }
+
+    # 2. Direct _send_via_resend_https under HTTP 403 sandbox validation_error
+    err_403 = urllib.error.HTTPError(
+        url="https://api.resend.com/emails",
+        code=403,
+        msg="Forbidden",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(
+            b'{"name":"validation_error","message":"You can only send testing emails to your own email address"}'
+        ),
+    )
+    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345"}):
+        with patch("urllib.request.urlopen", side_effect=err_403):
+            sbox_res = await _send_via_resend_https(
+                to_email="friend@gmail.com",
+                subject="Trip Receipt",
+                html_body="<p>Receipt</p>",
+                ics_content=ics_sample,
+                rendered_text="Formatted Itinerary Receipt",
+            )
+    assert sbox_res["delivery_status"] == "RENDERED_IN_SESSION"
+    assert sbox_res["recipient"] == "friend@gmail.com"
+    assert sbox_res["rendered_receipt"] == "Formatted Itinerary Receipt"
+    assert "BEGIN:VCALENDAR" in sbox_res["ics_calendar"]
+
+    # 3. End-to-end MCP send_confirmation_email with OSError(101)
+    db = await init_db(tmp_path / "emailer_fallback.sqlite3")
+    try:
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+        await create_trip(db, "trip-net", "Goa", 3_000_000, "init-net")
+        await hold_item(
+            db,
+            trip_id="trip-net",
+            item_id="FLI:BLR:GOI:2026-12-13:6E-735",
+            category="FLIGHT",
+            title="IndiGo 6E-735 (14:40)",
+            price_paise=470_400,
+            cancel_fee_bps=1000,
+            start_iso="2026-12-13T14:40:00+05:30",
+            end_iso="2026-12-13T15:50:00+05:30",
+            ttl_seconds=300,
+            idempotency_key="h-net",
+            expected_version=1,
+        )
+        await commit_hold(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "c-net", expected_version=2)
+        prep = await mcp_prepare_confirmation_email(ctx, "trip-net", "alden@gmail.com")
+        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+            with patch(
+                "urllib.request.urlopen",
+                side_effect=OSError(101, "Network is unreachable"),
+            ):
+                receipt = await mcp_send_confirmation_email(
+                    ctx,
+                    trip_id="trip-net",
+                    confirmation_token=prep["confirmation_token"],
+                    idempotency_key="rcpt-net-101",
+                )
+        assert receipt["delivery_status"] == "RENDERED_IN_SESSION"
+        assert receipt["recipient"] == "alden@gmail.com"
+        assert receipt["notice"] == "Outbound SMTP port blocked by host; full receipt delivered in-session."
+        assert receipt["rendered_receipt"]
+        assert "IndiGo 6E-735" in receipt["rendered_receipt"]
+        assert "BEGIN:VCALENDAR" in receipt["ics_calendar"]
+    finally:
+        await db.close()

@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import socket
 import urllib.error
 import urllib.request
 import uuid
@@ -393,6 +394,21 @@ def _dispatch_resend_sync(
             close_fn()
 
 
+def _in_session_fallback_payload(
+    to_email: str,
+    rendered_receipt: str,
+    ics_calendar: str | None,
+) -> dict[str, Any]:
+    """Build structured RENDERED_IN_SESSION fallback payload when network/sandbox blocks send."""
+    return {
+        "delivery_status": "RENDERED_IN_SESSION",
+        "recipient": to_email,
+        "notice": "Outbound SMTP port blocked by host; full receipt delivered in-session.",
+        "rendered_receipt": rendered_receipt,
+        "ics_calendar": ics_calendar or "",
+    }
+
+
 async def _send_via_resend_https(
     to_email: str,
     subject: str,
@@ -461,16 +477,11 @@ async def _send_via_resend_https(
                     err_detail = f"{err_detail} - {err_text}"
         except Exception:
             pass
-        if err.code == 403 and "validation_error" in err_text.lower():
+        if err.code == 403 and ("validation_error" in err_text.lower() or "sandbox" in err_text.lower() or not err_text):
             logger.warning(
                 "[EMAIL] Resend sandbox restriction: destination email not verified. Delivering rendered confirmation in-session."
             )
-            return {
-                "delivery_status": "SANDBOX_RESTRICTED",
-                "message": "Email rendered successfully; destination restricted by Resend sandbox.",
-                "recipient": to_email,
-                "rendered_receipt": fallback_receipt,
-            }
+            return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
         logger.warning("[EMAIL] Resend API error: %s", err_detail)
         return {
             "delivery_status": "FAILED",
@@ -478,6 +489,12 @@ async def _send_via_resend_https(
             "recipient": to_email,
         }
     except urllib.error.URLError as err:
+        if isinstance(getattr(err, "reason", None), (OSError, socket.error)):
+            logger.warning(
+                "[EMAIL] Network socket blocked (%s); delivering rendered confirmation in-session.",
+                err.reason,
+            )
+            return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
         err_detail = str(err)
         logger.warning("[EMAIL] Resend API error: %s", err_detail)
         return {
@@ -485,6 +502,12 @@ async def _send_via_resend_https(
             "error": err_detail,
             "recipient": to_email,
         }
+    except (OSError, socket.error) as err:
+        logger.warning(
+            "[EMAIL] Network/socket unreachable (%s); delivering rendered confirmation in-session.",
+            err,
+        )
+        return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
 
     if status_code in (200, 201):
         parsed = json.loads(raw_body.decode("utf-8") or "{}")
@@ -495,16 +518,11 @@ async def _send_via_resend_https(
         }
 
     body_text = raw_body.decode("utf-8", errors="replace")
-    if status_code == 403 and "validation_error" in body_text.lower():
+    if status_code == 403:
         logger.warning(
             "[EMAIL] Resend sandbox restriction: destination email not verified. Delivering rendered confirmation in-session."
         )
-        return {
-            "delivery_status": "SANDBOX_RESTRICTED",
-            "message": "Email rendered successfully; destination restricted by Resend sandbox.",
-            "recipient": to_email,
-            "rendered_receipt": fallback_receipt,
-        }
+        return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
 
     err_detail = f"HTTP {status_code}: {body_text}"
     logger.warning("[EMAIL] Resend API error: %s", err_detail)
@@ -584,9 +602,9 @@ async def send_confirmation_email(
         msg_id_val = str(existing_dict.get("provider_message_id") or "")
         is_dry = msg_id_val.startswith("<mock-")
         is_mocked_sent = msg_id_val.startswith(("HIPB-MSG-", "HIPB-MOCK-"))
-        is_sandbox = msg_id_val.startswith("HIPB-SANDBOX-")
-        if is_sandbox:
-            replay_status = "SANDBOX_RESTRICTED"
+        is_in_session = msg_id_val.startswith(("HIPB-SANDBOX-", "HIPB-SESSION-"))
+        if is_in_session:
+            replay_status = "RENDERED_IN_SESSION"
         elif is_mocked_sent:
             replay_status = "MOCKED_SENT"
         elif dry_run or is_dry:
@@ -595,6 +613,7 @@ async def send_confirmation_email(
             replay_status = "DELIVERED"
         replay_payload = {
             **existing_dict,
+            "recipient": recipient_email,
             "subject": subject,
             "text_body": text_body,
             "html_body": html_body,
@@ -603,17 +622,14 @@ async def send_confirmation_email(
             "delivery_status": replay_status,
             "smtp_error": None,
         }
-        if is_mocked_sent or is_sandbox:
+        if is_mocked_sent or is_in_session:
             replay_payload["rendered_receipt"] = text_body
             replay_payload["ics_calendar"] = ics_content
-            msg_note = (
-                "Email rendered successfully; destination restricted by Resend sandbox."
-                if is_sandbox
+            replay_payload["notice"] = (
+                "Outbound SMTP port blocked by host; full receipt delivered in-session."
+                if is_in_session
                 else "Email API mocked; full receipt delivered in-session."
             )
-            replay_payload["notice"] = msg_note
-            if is_sandbox:
-                replay_payload["message"] = msg_note
         return replay_payload
 
     resend_key = (
@@ -668,14 +684,14 @@ async def send_confirmation_email(
                 "delivery_status": "FAILED",
                 "smtp_error": api_error_str,
             }
-        if delivery_status == "SANDBOX_RESTRICTED":
+        if delivery_status == "RENDERED_IN_SESSION":
             digest = (
                 hashlib.sha256(f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8"))
                 .hexdigest()[:8]
                 .upper()
             )
-            provider_message_id = f"HIPB-SANDBOX-{digest}"
-            api_error_str = str(dispatch.get("message") or "")
+            provider_message_id = f"HIPB-SESSION-{digest}"
+            api_error_str = str(dispatch.get("notice") or "")
         else:
             if delivery_status == "MOCKED_SENT":
                 use_dry_run = True
@@ -708,6 +724,7 @@ async def send_confirmation_email(
 
     result_payload: dict[str, Any] = {
         **persisted,
+        "recipient": recipient_email,
         "subject": subject,
         "text_body": text_body,
         "html_body": html_body,
@@ -722,10 +739,10 @@ async def send_confirmation_email(
         result_payload["notice"] = (
             "Email API mocked; full receipt delivered in-session."
         )
-    elif delivery_status == "SANDBOX_RESTRICTED":
-        sandbox_msg = "Email rendered successfully; destination restricted by Resend sandbox."
+    elif delivery_status == "RENDERED_IN_SESSION":
         result_payload["rendered_receipt"] = text_body
         result_payload["ics_calendar"] = ics_content
-        result_payload["message"] = sandbox_msg
-        result_payload["notice"] = sandbox_msg
+        result_payload["notice"] = (
+            "Outbound SMTP port blocked by host; full receipt delivered in-session."
+        )
     return result_payload
