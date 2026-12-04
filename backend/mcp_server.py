@@ -53,12 +53,15 @@ from backend.ledger import (
     IdempotencyConflictError,
     LedgerError,
     StaleVersionError,
+    VerificationError,
     _fetch_trip,
     cancel_item as _cancel_item,
     commit_hold as _commit_hold,
     create_trip as _create_trip,
     hold_item as _hold_item,
+    reject_government_id_fields as _reject_government_id_fields,
     set_category_budgets as _set_category_budgets,
+    verify_trip_code as _verify_trip_code,
 )
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -142,7 +145,7 @@ _SENSITIVE_TOKEN_RE = re.compile(
     r"|\b(?:re|gsk|sk|rk|pk|lk|whsec)_[A-Za-z0-9_\-]{6,}"
     r"|\bsk-[A-Za-z0-9_\-]{6,}"
     r"|\bAIza[0-9A-Za-z\-_]{10,}"
-    r"|\b(?:RESEND_API_KEY|GROQ_API_KEY|LIVEKIT_API_SECRET|HIPB_EMAIL_TOKEN_SECRET)\s*=\s*\S+"
+    r"|\b(?:RESEND_API_KEY|GROQ_API_KEY|LIVEKIT_API_SECRET|HIPB_EMAIL_TOKEN_SECRET|verification_code|code_hash|code_salt)\s*[:=]\s*\S+"
     r")"
 )
 _SENSITIVE_PATH_RE = re.compile(
@@ -150,11 +153,13 @@ _SENSITIVE_PATH_RE = re.compile(
     r"|/(?:Users|home|app|tmp|var|etc|opt|srv|root)/[^\s'\",;)]+"
     r"|\b[^\s'\",;)]+\.(?:db|sqlite|sqlite3)\b)"
 )
+_SENSITIVE_GOV_ID_RE = re.compile(r"\b\d{4}[\s\-]\d{4}[\s\-]\d{4}\b|\b\d{12}\b")
 
 
 def _redact_sensitive_text(text: str) -> str:
     redacted = _SENSITIVE_TOKEN_RE.sub("[REDACTED_SECRET]", str(text))
     redacted = _SENSITIVE_PATH_RE.sub("[REDACTED_PATH]", redacted)
+    redacted = _SENSITIVE_GOV_ID_RE.sub("[REDACTED_ID]", redacted)
     return redacted
 
 
@@ -189,6 +194,8 @@ def _raise_tool_error(exc: Exception) -> None:
         raise ToolError(
             f"Idempotency conflict: {_redact_sensitive_text(str(exc))}. Use a fresh idempotency_key for a new operation."
         ) from exc
+    if isinstance(exc, VerificationError):
+        raise ToolError(f"Verification failed: {_redact_sensitive_text(str(exc))}") from exc
     if isinstance(exc, LedgerError):
         raise ToolError(f"Booking/ledger error: {_redact_sensitive_text(str(exc))}") from exc
     if isinstance(exc, ValueError):
@@ -223,6 +230,7 @@ async def create_trip(
     destination: Annotated[str, Field(description="Destination city or code (e.g. 'Goa', 'Jaipur', 'Kochi', 'Coorg').")],
     budget_paise: Annotated[int, Field(description="Total trip budget in integer paise (1 INR = 100 paise, e.g. 3500000 for 35,000 INR).")],
     idempotency_key: Annotated[str, Field(description="Unique deterministic key to prevent duplicate trip creation on retries.")],
+    verification_code: Annotated[str | None, Field(description="Optional short trip-scoped verification passcode (4-16 characters; never Aadhaar or passport numbers).")] = None,
 ) -> dict[str, Any]:
     """Create a new trip with a unique trip_id, exact integer-paise budget, and initial BUDGET_INIT ledger entry.
 
@@ -230,7 +238,14 @@ async def create_trip(
     """
     try:
         return _sanitize_rupee_fields(
-            await _create_trip(_get_db(ctx), trip_id, destination, budget_paise, idempotency_key)
+            await _create_trip(
+                _get_db(ctx),
+                trip_id,
+                destination,
+                budget_paise,
+                idempotency_key,
+                verification_code=verification_code,
+            )
         )
     except Exception as exc:
         _raise_tool_error(exc)
@@ -387,6 +402,7 @@ async def hold_option(
     origin: Annotated[str | None, Field(description="Optional origin city or IATA code (e.g. 'BLR') from search_top_three_options.")] = None,
     destination: Annotated[str | None, Field(description="Optional destination city or IATA code (e.g. 'GOI', 'GOX', 'Goa') from search_top_three_options.")] = None,
     option_id: Annotated[str | None, Field(description="Optional exact option_id from search_top_three_options (e.g. 'FLI:BLR:GOX:2026-12-13:AI-840').")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Place a temporary budget hold on an option (Step 1 of two-step booking).
 
@@ -402,6 +418,7 @@ async def hold_option(
             )
         db = _get_db(ctx)
         trip_record = await _fetch_trip(db, trip_id)
+        await _verify_trip_code(db, trip_id, verification_code)
         flight_item: dict[str, Any] | None = None
         hold_metadata: dict[str, Any] | None = None
         if cat == "FLIGHT":
@@ -494,6 +511,7 @@ async def hold_option(
             idempotency_key=idempotency_key,
             expected_version=expected_version,
             metadata=hold_metadata,
+            verification_code=verification_code,
         )
         fee_bps = int(res["item"]["cancel_fee_bps"])
         res["hold_id"] = res["item"]["item_id"]
@@ -539,6 +557,7 @@ async def commit_hold(
     item_id: Annotated[str, Field(description="The item_id / hold_id returned by hold_option.")],
     idempotency_key: Annotated[str, Field(description="Unique deterministic key so repeated confirmations never double-book.")],
     expected_version: Annotated[int, Field(description="Latest trip itinerary_version returned by hold_option.")],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Finalize a HELD item into a CONFIRMED booking (Step 2 of two-step booking) and mint a unique PNR.
 
@@ -551,6 +570,7 @@ async def commit_hold(
             item_id=item_id,
             idempotency_key=idempotency_key,
             expected_version=expected_version,
+            verification_code=verification_code,
         )
         fee_bps = int(res["item"]["cancel_fee_bps"])
         res["cancellation_policy_text"] = (
@@ -578,14 +598,17 @@ async def preview_itinerary_change(
     new_end_iso: Annotated[str | None, Field(description="Optional new ISO-8601 end date/time.")] = None,
     new_price_paise: Annotated[int | None, Field(description="Optional new total price in integer paise.")] = None,
     change_fee_bps: Annotated[int | None, Field(description="Optional override fee in basis points; defaults to item's cancel_fee_bps.")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Read-only simulation of modifying a booked item (Step 1 of two-step change flow).
 
     Computes exact fare delta, modification fee, projected budget, and linked dependency warnings (such as orphaned activities or transfer pickup shifts), returning a preview_hash for apply_itinerary_change.
     """
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         result = await _preview_itinerary_change(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             item_id=item_id,
             new_option_id=new_option_id,
@@ -619,15 +642,18 @@ async def apply_itinerary_change(
     new_price_paise: Annotated[int | None, Field(description="Must match the new_price_paise passed to preview_itinerary_change.")] = None,
     new_title: Annotated[str | None, Field(description="Optional updated display title.")] = None,
     change_fee_bps: Annotated[int | None, Field(description="Must match change_fee_bps passed to preview_itinerary_change.")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Atomically apply a previewed itinerary modification (Step 2 of two-step change flow).
 
     Verifies preview_hash and expected_version, posts immutable MODIFY_DEBIT/MODIFY_REFUND and CANCEL_FEE ledger entries, and returns the updated item and ledger summary.
     """
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         return _sanitize_rupee_fields(
             await _apply_itinerary_change(
-                _get_db(ctx),
+                db,
                 trip_id=trip_id,
                 item_id=item_id,
                 preview_hash=preview_hash,
@@ -658,6 +684,7 @@ async def cancel_itinerary_item(
     item_id: Annotated[str, Field(description="Confirmed or modified item_id to cancel.")],
     idempotency_key: Annotated[str, Field(description="Unique deterministic key for this cancellation.")],
     expected_version: Annotated[int, Field(description="Latest trip itinerary_version.")],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Cancel a confirmed or modified item, posting paired CANCEL_REFUND and CANCEL_FEE ledger entries.
 
@@ -671,6 +698,7 @@ async def cancel_itinerary_item(
                 item_id=item_id,
                 idempotency_key=idempotency_key,
                 expected_version=expected_version,
+                verification_code=verification_code,
             )
         )
     except Exception as exc:
@@ -686,10 +714,13 @@ async def cancel_itinerary_item(
 async def get_itinerary_and_ledger(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Read back the authoritative itinerary items, computed ledger summary, active rejection notes, and itinerary_version."""
     try:
-        return _sanitize_rupee_fields(await _get_itinerary_and_ledger(_get_db(ctx), trip_id=trip_id))
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
+        return _sanitize_rupee_fields(await _get_itinerary_and_ledger(db, trip_id=trip_id))
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -709,10 +740,15 @@ async def add_travelers(
         list[dict[str, Any]],
         Field(description="List of traveler dicts with traveler_id, name, email, optional split_weight (default 1), max_personal_budget_paise, and preferences."),
     ],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> list[dict[str, Any]]:
     """Add or update travelers and their split weights, personal budget caps, or preferences for a trip."""
     try:
-        return await _add_travelers(_get_db(ctx), trip_id=trip_id, travelers=travelers)
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
+        for t in travelers:
+            _reject_government_id_fields(t)
+        return await _add_travelers(db, trip_id=trip_id, travelers=travelers)
     except Exception as exc:
         _raise_tool_error(exc)
 
@@ -730,6 +766,7 @@ async def set_item_participants(
     item_id: Annotated[str, Field(description="Existing item_id (activity, hotel, etc.) to update participants for.")],
     traveler_ids: Annotated[list[str] | None, Field(description="Explicit list of participating traveler_ids.")] = None,
     exclude_traveler_names: Annotated[list[str] | None, Field(description="Names of travelers opting out (matched case-insensitively/fuzzily against trip travelers).")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Set who participates in an item so opted-out travelers are excluded from its split.
 
@@ -737,12 +774,6 @@ async def set_item_participants(
     """
     try:
         db = _get_db(ctx)
-        included_ids = await _set_item_participants(
-            db,
-            item_id=item_id,
-            traveler_ids=traveler_ids,
-            exclude_traveler_names=exclude_traveler_names,
-        )
         async with db.execute(
             "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
             (item_id,),
@@ -751,6 +782,13 @@ async def set_item_participants(
         if row is None:
             raise LedgerError(f"Item not found: {item_id}")
         trip_id = row["trip_id"]
+        await _verify_trip_code(db, trip_id, verification_code)
+        included_ids = await _set_item_participants(
+            db,
+            item_id=item_id,
+            traveler_ids=traveler_ids,
+            exclude_traveler_names=exclude_traveler_names,
+        )
         all_travelers = await _fetch_travelers(db, trip_id)
         included_set = set(included_ids)
         return {
@@ -786,11 +824,14 @@ async def set_category_budgets(
         dict[str, float | int],
         Field(description="Map of category (FLIGHT, TRAIN, BUS, HOTEL, ACTIVITY, TRANSFER) to max budget in rupees (e.g. {'FLIGHT': 15000, 'HOTEL': 12000})."),
     ],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Set per-category max budget caps in rupees so searches filter out options above each category's cap."""
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         return await _set_category_budgets(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             category_budgets_rupees=category_budgets_rupees,
         )
@@ -811,11 +852,14 @@ async def compute_group_split(
         bool,
         Field(description="If True, cap any traveler exceeding max_personal_budget_paise and redistribute overflow across uncapped travelers using Hamilton's method."),
     ] = False,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Compute per-traveler integer-paise Hamilton splits reconciled exactly against net_committed_paise."""
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         result = await _compute_group_split(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             redistribute_cap_overflow=redistribute_cap_overflow,
         )
@@ -834,14 +878,17 @@ async def prepare_confirmation_email(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
     recipient_email: Annotated[str, Field(description="Recipient email address provided by the user (placeholder domains like example.com are rejected).")],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Step 1 of 2-step email confirmation: validate recipient_email and return a confirmation_token.
 
     Spell out the returned recipient_email to the user and wait for an explicit Yes before calling send_confirmation_email with the returned confirmation_token.
     """
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         return await _prepare_confirmation_email(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             recipient_email=recipient_email,
         )
@@ -862,15 +909,18 @@ async def send_confirmation_email(
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
     confirmation_token: Annotated[str, Field(description="Signed confirmation_token returned by prepare_confirmation_email after the user confirmed the spelled-out email address.")],
     idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to prevent duplicate sends; defaults to confirmation_token.")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Step 2 of 2-step email confirmation: verify confirmation_token and send the live receipt via Gmail SMTP (port 587 STARTTLS)."""
     try:
         if idempotency_key is not None and not str(idempotency_key).strip():
             raise ValueError("idempotency_key must be non-empty when provided")
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         recipient_email = _verify_confirmation_token(trip_id, confirmation_token)
         eff_key = idempotency_key or confirmation_token
         return await _send_confirmation_email(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             recipient_email=recipient_email,
             idempotency_key=eff_key,

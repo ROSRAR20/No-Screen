@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -45,6 +48,159 @@ class HoldExpiredError(LedgerError):
 
 class IdempotencyConflictError(LedgerError):
     """Raised when an idempotency_key is reused for a different operation or target."""
+
+
+class VerificationError(LedgerError):
+    """Raised when trip-scoped traveler verification fails or a raw government ID is supplied."""
+
+
+_AADHAAR_RE = re.compile(r"^\d{4}[\s\-]?\d{4}[\s\-]?\d{4}$")
+_AADHAAR_ANYWHERE_RE = re.compile(r"\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b")
+_PASSPORT_RE = re.compile(r"^[A-Za-z]{1,2}\d{6,8}$")
+_PASSPORT_ANYWHERE_RE = re.compile(r"\b[A-Za-z]{1,2}\d{7,8}\b")
+_PAN_RE = re.compile(r"^[A-Za-z]{5}\d{4}[A-Za-z]$")
+_PAN_ANYWHERE_RE = re.compile(r"\b[A-Za-z]{5}\d{4}[A-Za-z]\b")
+_GOV_ID_KEYWORDS_RE = re.compile(r"(?i)\b(aadhaar|aadhar|passport|pan[_\s-]?card|ssn)\b")
+_BLOCKED_TRAVELER_ID_KEYS = {
+    "aadhaar",
+    "aadhar",
+    "aadhaar_number",
+    "aadhar_number",
+    "passport",
+    "passport_no",
+    "passport_number",
+    "pan",
+    "pan_number",
+    "ssn",
+    "gov_id",
+    "govt_id",
+    "government_id",
+    "national_id",
+    "id_number",
+    "driving_license",
+    "voter_id",
+}
+
+
+def _contains_government_id(text: str) -> bool:
+    cleaned = str(text).strip()
+    digits_only = re.sub(r"[\s\-]", "", cleaned)
+    if _AADHAAR_RE.match(cleaned) or (digits_only.isdigit() and len(digits_only) >= 9):
+        return True
+    if _PASSPORT_RE.match(cleaned) or _PAN_RE.match(cleaned):
+        return True
+    if _GOV_ID_KEYWORDS_RE.search(cleaned):
+        return True
+    return False
+
+
+def validate_verification_code(code: str) -> str:
+    """Validate a short trip-scoped passcode (4-16 chars) and reject raw government IDs."""
+    if not isinstance(code, str) or any(ord(ch) < 32 for ch in code):
+        raise VerificationError("Verification code must be a single-line string (4-16 characters).")
+    cleaned = code.strip()
+    if _contains_government_id(cleaned):
+        raise VerificationError(
+            "Raw government ID numbers (such as Aadhaar or passport numbers) are not permitted; "
+            "provide a short trip passcode (4-16 characters)."
+        )
+    if len(cleaned) < 4 or len(cleaned) > 16:
+        raise VerificationError("Verification code must be between 4 and 16 characters.")
+    return cleaned
+
+
+def reject_government_id_fields(obj: Any) -> None:
+    """Recursively reject raw government ID keys or Aadhaar/PAN/passport values on traveler payloads."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key_norm = str(k).strip().lower()
+            if key_norm in _BLOCKED_TRAVELER_ID_KEYS:
+                raise VerificationError(
+                    "Raw government ID fields (such as Aadhaar or passport numbers) must not be collected or stored."
+                )
+            if key_norm not in ("traveler_id", "email"):
+                reject_government_id_fields(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            reject_government_id_fields(item)
+    elif isinstance(obj, str):
+        text = obj.strip()
+        if (
+            _AADHAAR_ANYWHERE_RE.search(text)
+            or _PAN_ANYWHERE_RE.search(text)
+            or _PASSPORT_ANYWHERE_RE.search(text)
+        ):
+            raise VerificationError(
+                "Raw government ID numbers (such as Aadhaar, PAN, or passport numbers) must not be stored."
+            )
+
+
+def _hash_verification_code(trip_id: str, code_salt: str, cleaned_code: str) -> str:
+    return hashlib.sha256(f"{code_salt}:{trip_id}:{cleaned_code}".encode("utf-8")).hexdigest()
+
+
+async def set_trip_verification_code(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    verification_code: str,
+) -> dict[str, Any]:
+    """Configure or rotate a salted trip-scoped verification passcode hash for trip_id."""
+    cleaned = validate_verification_code(verification_code)
+    now_iso = _utc_now().isoformat()
+    salt = secrets.token_hex(16)
+    digest = _hash_verification_code(trip_id, salt, cleaned)
+
+    async with begin_immediate(db):
+        await _fetch_trip(db, trip_id)
+        await db.execute(
+            """
+            INSERT INTO trip_verifications (trip_id, code_salt, code_hash, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(trip_id) DO UPDATE SET
+                code_salt = excluded.code_salt,
+                code_hash = excluded.code_hash,
+                updated_at = excluded.updated_at
+            """,
+            (trip_id, salt, digest, now_iso),
+        )
+    return {"trip_id": trip_id, "verification_required": True}
+
+
+async def verify_trip_code(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    verification_code: str | None = None,
+) -> None:
+    """Verify trip-scoped passcode against trip_id without leaking secrets or other trips."""
+    await _fetch_trip(db, trip_id)
+    async with db.execute(
+        "SELECT code_salt, code_hash FROM trip_verifications WHERE trip_id = ?",
+        (trip_id,),
+    ) as cur:
+        row = await cur.fetchone()
+
+    if row is None:
+        if verification_code is not None:
+            if isinstance(verification_code, str) and _contains_government_id(verification_code):
+                raise VerificationError(
+                    "Raw government ID numbers (such as Aadhaar or passport numbers) are not permitted."
+                )
+            raise VerificationError(f"Verification code is not valid for trip {trip_id}.")
+        return
+
+    if not isinstance(verification_code, str) or not verification_code.strip():
+        raise VerificationError(f"Verification code required for trip {trip_id}.")
+
+    cleaned = verification_code.strip()
+    if _contains_government_id(cleaned):
+        raise VerificationError(
+            "Raw government ID numbers (such as Aadhaar or passport numbers) are not permitted; "
+            "provide the trip verification passcode."
+        )
+
+    expected_hash = _hash_verification_code(trip_id, row["code_salt"], cleaned)
+    if not hmac.compare_digest(expected_hash, row["code_hash"]):
+        raise VerificationError(f"Invalid verification code for trip {trip_id}.")
 
 
 def _utc_now() -> datetime:
@@ -233,6 +389,7 @@ async def create_trip(
     destination: str,
     budget_paise: int,
     idempotency_key: str,
+    verification_code: str | None = None,
 ) -> dict[str, Any]:
     """Create a new trip and record its initial BUDGET_INIT ledger entry."""
     if not isinstance(trip_id, str) or not trip_id.strip():
@@ -244,6 +401,7 @@ async def create_trip(
     if budget_paise < 0:
         raise LedgerError("budget_paise must be non-negative")
 
+    cleaned_code = validate_verification_code(verification_code) if verification_code is not None else None
     now_iso = _utc_now().isoformat()
     async with begin_immediate(db):
         async with db.execute(
@@ -251,6 +409,15 @@ async def create_trip(
             (trip_id,),
         ) as cur:
             existing_trip = await cur.fetchone()
+
+        if existing_trip is not None:
+            async with db.execute(
+                "SELECT 1 FROM trip_verifications WHERE trip_id = ?",
+                (trip_id,),
+            ) as cur:
+                has_existing_verif = await cur.fetchone() is not None
+            if has_existing_verif or verification_code is not None:
+                await verify_trip_code(db, trip_id, verification_code)
 
         if existing_trip is not None and int(existing_trip["budget_paise"]) != budget_paise:
             async with db.execute(
@@ -296,10 +463,23 @@ async def create_trip(
                     "VALUES (?, NULL, ?, 'BUDGET_INIT', ?, 'Initial trip budget', ?)",
                     (trip_id, idempotency_key, budget_paise, now_iso),
                 )
+                if cleaned_code is not None:
+                    salt = secrets.token_hex(16)
+                    digest = _hash_verification_code(trip_id, salt, cleaned_code)
+                    await db.execute(
+                        "INSERT INTO trip_verifications (trip_id, code_salt, code_hash, updated_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (trip_id, salt, digest, now_iso),
+                    )
 
     trip = await _fetch_trip(db, trip_id)
     summary = await get_ledger_summary(db, trip_id)
-    return {**trip, "ledger": summary}
+    async with db.execute(
+        "SELECT 1 FROM trip_verifications WHERE trip_id = ?",
+        (trip_id,),
+    ) as cur:
+        verif_row = await cur.fetchone()
+    return {**trip, "ledger": summary, "verification_required": verif_row is not None}
 
 
 async def hold_item(
@@ -316,6 +496,7 @@ async def hold_item(
     idempotency_key: str,
     expected_version: int,
     metadata: dict[str, Any] | None = None,
+    verification_code: str | None = None,
 ) -> dict[str, Any]:
     """Place a temporary hold on an itinerary item if budget and version allow."""
     if not isinstance(trip_id, str) or not trip_id.strip():
@@ -334,6 +515,7 @@ async def hold_item(
 
     async with begin_immediate(db):
         trip = await _fetch_trip(db, trip_id)
+        await verify_trip_code(db, trip_id, verification_code)
         already_exists = await _check_idempotency(
             db,
             (idempotency_key,),
@@ -451,6 +633,7 @@ async def commit_hold(
     item_id: str,
     idempotency_key: str,
     expected_version: int,
+    verification_code: str | None = None,
 ) -> dict[str, Any]:
     """Confirm a HELD item, minting a deterministic PNR and posting HOLD_RELEASE + BOOK_DEBIT."""
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
@@ -466,6 +649,7 @@ async def commit_hold(
     async with begin_immediate(db):
         trip = await _fetch_trip(db, trip_id)
         item = await _fetch_item(db, trip_id, item_id)
+        await verify_trip_code(db, trip_id, verification_code)
 
         if item["status"] == "CONFIRMED":
             idempotent_replay = True
@@ -567,6 +751,7 @@ async def cancel_item(
     item_id: str,
     idempotency_key: str,
     expected_version: int,
+    verification_code: str | None = None,
 ) -> dict[str, Any]:
     """Cancel a CONFIRMED or MODIFIED item, posting paired CANCEL_REFUND and CANCEL_FEE entries."""
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
@@ -578,6 +763,7 @@ async def cancel_item(
     async with begin_immediate(db):
         trip = await _fetch_trip(db, trip_id)
         item = await _fetch_item(db, trip_id, item_id)
+        await verify_trip_code(db, trip_id, verification_code)
         already_exists = await _check_idempotency(
             db,
             (refund_key, fee_key),

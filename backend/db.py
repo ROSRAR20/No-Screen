@@ -36,6 +36,16 @@ async def init_schema(db: aiosqlite.Connection) -> None:
     """Apply the SQLite schema from schema.sql to an open connection."""
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
     await db.executescript(schema_sql)
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trip_verifications (
+            trip_id TEXT PRIMARY KEY REFERENCES trips(trip_id),
+            code_salt TEXT NOT NULL,
+            code_hash TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
     await db.execute("PRAGMA journal_mode=WAL;")
     await db.execute("PRAGMA foreign_keys=ON;")
 
@@ -52,6 +62,7 @@ async def reset_demo_data(db: aiosqlite.Connection) -> dict[str, Any]:
     await db.executescript(
         """
         PRAGMA foreign_keys=OFF;
+        DROP TABLE IF EXISTS trip_verifications;
         DROP TABLE IF EXISTS category_budgets;
         DROP TABLE IF EXISTS email_receipts;
         DROP TABLE IF EXISTS item_participants;
