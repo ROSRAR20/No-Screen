@@ -53,6 +53,7 @@ from backend.ledger import (
     IdempotencyConflictError,
     LedgerError,
     StaleVersionError,
+    _fetch_trip,
     cancel_item as _cancel_item,
     commit_hold as _commit_hold,
     create_trip as _create_trip,
@@ -400,15 +401,11 @@ async def hold_option(
                 f"Invalid category {category!r}. Must be one of {', '.join(VALID_ITEM_CATEGORIES)}."
             )
         db = _get_db(ctx)
+        trip_record = await _fetch_trip(db, trip_id)
         flight_item: dict[str, Any] | None = None
         hold_metadata: dict[str, Any] | None = None
         if cat == "FLIGHT":
-            async with db.execute(
-                "SELECT destination FROM trips WHERE trip_id = ?",
-                (trip_id,),
-            ) as cur:
-                trip_row = await cur.fetchone()
-            trip_dest = trip_row["destination"] if trip_row is not None else None
+            trip_dest = trip_record["destination"]
             async with db.execute(
                 "SELECT COUNT(*) AS cnt FROM travelers WHERE trip_id = ?",
                 (trip_id,),
@@ -751,6 +748,8 @@ async def set_item_participants(
             (item_id,),
         ) as cur:
             row = await cur.fetchone()
+        if row is None:
+            raise LedgerError(f"Item not found: {item_id}")
         trip_id = row["trip_id"]
         all_travelers = await _fetch_travelers(db, trip_id)
         included_set = set(included_ids)

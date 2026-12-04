@@ -333,6 +333,7 @@ async def hold_item(
     idempotent_replay = False
 
     async with begin_immediate(db):
+        trip = await _fetch_trip(db, trip_id)
         already_exists = await _check_idempotency(
             db,
             (idempotency_key,),
@@ -341,7 +342,6 @@ async def hold_item(
             expected_types=("HOLD",),
         )
         if not already_exists:
-            trip = await _fetch_trip(db, trip_id)
             async with db.execute(
                 "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
                 (item_id,),
@@ -453,6 +453,8 @@ async def commit_hold(
     expected_version: int,
 ) -> dict[str, Any]:
     """Confirm a HELD item, minting a deterministic PNR and posting HOLD_RELEASE + BOOK_DEBIT."""
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise LedgerError("idempotency_key must be a non-empty string")
     release_key = f"{idempotency_key}:HOLD_RELEASE"
     debit_key = f"{idempotency_key}:BOOK_DEBIT"
     now_dt = _utc_now()
@@ -567,11 +569,15 @@ async def cancel_item(
     expected_version: int,
 ) -> dict[str, Any]:
     """Cancel a CONFIRMED or MODIFIED item, posting paired CANCEL_REFUND and CANCEL_FEE entries."""
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise LedgerError("idempotency_key must be a non-empty string")
     refund_key = f"{idempotency_key}:CANCEL_REFUND"
     fee_key = f"{idempotency_key}:CANCEL_FEE"
     now_iso = _utc_now().isoformat()
 
     async with begin_immediate(db):
+        trip = await _fetch_trip(db, trip_id)
+        item = await _fetch_item(db, trip_id, item_id)
         already_exists = await _check_idempotency(
             db,
             (refund_key, fee_key),
@@ -580,13 +586,11 @@ async def cancel_item(
             expected_types=("CANCEL_REFUND", "CANCEL_FEE"),
         )
         if not already_exists:
-            trip = await _fetch_trip(db, trip_id)
             if trip["itinerary_version"] != expected_version:
                 raise StaleVersionError(
                     f"Expected version {expected_version}, current is {trip['itinerary_version']}"
                 )
 
-            item = await _fetch_item(db, trip_id, item_id)
             if item["status"] not in ("CONFIRMED", "MODIFIED"):
                 raise LedgerError(
                     f"Cannot cancel item {item_id} with status {item['status']}"
