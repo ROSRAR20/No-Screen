@@ -268,6 +268,7 @@ async def search_top_three_options(
     nights: Annotated[int, Field(description="Number of nights for HOTEL searches (defaults to 1).")] = 1,
     travelers_count: Annotated[int, Field(description="Number of travelers for FLIGHT/TRAIN/BUS/ACTIVITY pricing (if omitted or 1, automatically uses the trip's recorded travelers count when > 1).")] = 1,
     prefer_nonstop: Annotated[bool, Field(description="Whether to boost nonstop options in Balanced ranking.")] = False,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Search the catalog and return at most 3 ranked Rule-of-Three options (best_value, balanced, convenience).
 
@@ -276,8 +277,10 @@ async def search_top_three_options(
     Always speak the departure date and the exact arrival airport (e.g. Dabolim GOI vs Mopa GOX) when presenting flight choices.
     """
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
         result = await _search_top_three_options(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             category=category,
             destination=destination,
@@ -358,14 +361,18 @@ async def record_rejection_note(
     operator: Annotated[str, Field(description="Comparison operator: gt, gte, lt, lte, eq, neq, not_in, or contains.")],
     value: Annotated[Any, Field(description="Target value that acceptable items must satisfy (e.g. 8.0 for departure_hour >= 8.0, or 'Panaji' for locality == 'Panaji').")],
     raw_quote: Annotated[str, Field(description="Human-readable summary of the constraint (e.g. 'no flights before 8 AM').")],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Persist a user preference or rejection constraint so future searches honor it automatically.
 
     Call this immediately when the user rejects an option or states a time, locality, or property constraint, then re-call search_top_three_options.
     """
     try:
+        db = _get_db(ctx)
+        await _verify_trip_code(db, trip_id, verification_code)
+        _reject_government_id_fields({"value": value, "raw_quote": raw_quote})
         return await _record_rejection_note(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             category=category,
             constraint_type=constraint_type,
@@ -767,6 +774,7 @@ async def set_item_participants(
     traveler_ids: Annotated[list[str] | None, Field(description="Explicit list of participating traveler_ids.")] = None,
     exclude_traveler_names: Annotated[list[str] | None, Field(description="Names of travelers opting out (matched case-insensitively/fuzzily against trip travelers).")] = None,
     verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+    trip_id: Annotated[str | None, Field(description="Optional owning trip_id to enforce strict (trip_id, item_id) ownership.")] = None,
 ) -> dict[str, Any]:
     """Set who participates in an item so opted-out travelers are excluded from its split.
 
@@ -774,22 +782,27 @@ async def set_item_participants(
     """
     try:
         db = _get_db(ctx)
+        if trip_id is not None:
+            if not isinstance(trip_id, str) or not trip_id.strip():
+                raise LedgerError("trip_id must be a non-empty string")
+            await _fetch_trip(db, trip_id)
         async with db.execute(
             "SELECT trip_id FROM itinerary_items WHERE item_id = ?",
             (item_id,),
         ) as cur:
             row = await cur.fetchone()
-        if row is None:
-            raise LedgerError(f"Item not found: {item_id}")
-        trip_id = row["trip_id"]
-        await _verify_trip_code(db, trip_id, verification_code)
+        if row is None or (trip_id is not None and row["trip_id"] != trip_id):
+            scope_note = f" for trip {trip_id}" if trip_id is not None else ""
+            raise LedgerError(f"Item {item_id} not found{scope_note}")
+        owning_trip_id = row["trip_id"]
+        await _verify_trip_code(db, owning_trip_id, verification_code)
         included_ids = await _set_item_participants(
             db,
             item_id=item_id,
             traveler_ids=traveler_ids,
             exclude_traveler_names=exclude_traveler_names,
         )
-        all_travelers = await _fetch_travelers(db, trip_id)
+        all_travelers = await _fetch_travelers(db, owning_trip_id)
         included_set = set(included_ids)
         return {
             "item_id": item_id,

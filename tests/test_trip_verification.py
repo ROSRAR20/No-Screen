@@ -24,6 +24,8 @@ from backend.mcp_server import (
     hold_option,
     prepare_confirmation_email,
     preview_itinerary_change,
+    record_rejection_note,
+    search_top_three_options,
     send_confirmation_email,
     set_category_budgets,
     set_item_participants,
@@ -274,6 +276,30 @@ async def test_missing_wrong_or_cross_trip_verification_rejected(tmp_path):
                 )
 
             with pytest.raises(ToolError):
+                await search_top_three_options(
+                    ctx,
+                    trip_id="trip-a",
+                    category="HOTEL",
+                    destination="Goa",
+                    start_iso="2026-12-10T14:00:00+05:30",
+                    end_iso="2026-12-12T11:00:00+05:30",
+                    verification_code=bad_code,
+                )
+
+            with pytest.raises(ToolError):
+                await record_rejection_note(
+                    ctx,
+                    trip_id="trip-a",
+                    category="HOTEL",
+                    constraint_type="hard_filter",
+                    field="rating",
+                    operator="gte",
+                    value=4.0,
+                    raw_quote="4 star or better",
+                    verification_code=bad_code,
+                )
+
+            with pytest.raises(ToolError):
                 await send_confirmation_email(
                     ctx,
                     trip_id="trip-a",
@@ -281,6 +307,30 @@ async def test_missing_wrong_or_cross_trip_verification_rejected(tmp_path):
                     idempotency_key="k-unauth-email",
                     verification_code=bad_code,
                 )
+
+        # Valid passcode unlocks search_top_three_options and record_rejection_note too
+        note = await record_rejection_note(
+            ctx,
+            trip_id="trip-a",
+            category="HOTEL",
+            constraint_type="hard_filter",
+            field="rating",
+            operator="gte",
+            value=4.0,
+            raw_quote="4 star or better",
+            verification_code="ALPHA-11",
+        )
+        assert note["trip_id"] == "trip-a"
+        search_ok = await search_top_three_options(
+            ctx,
+            trip_id="trip-a",
+            category="HOTEL",
+            destination="Goa",
+            start_iso="2026-12-10T14:00:00+05:30",
+            end_iso="2026-12-12T11:00:00+05:30",
+            verification_code="ALPHA-11",
+        )
+        assert len(search_ok["options"]) >= 1
 
         # Trip A hold remained untouched
         state_a = await get_itinerary_and_ledger(ctx, "trip-a", verification_code="ALPHA-11")

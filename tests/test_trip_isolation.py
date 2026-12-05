@@ -208,6 +208,15 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
             )
         with pytest.raises(ToolError):
             await set_item_participants(ctx, item_id=hold_a_id, traveler_ids=["trav-beta-1"])
+        with pytest.raises(ToolError) as exc_part_scope:
+            await set_item_participants(
+                ctx,
+                item_id=hold_a_id,
+                traveler_ids=["trav-alpha-1"],
+                trip_id="trip-beta",
+            )
+        assert "not found for trip trip-beta" in str(exc_part_scope.value)
+        assert "trip-alpha" not in str(exc_part_scope.value)
 
         # 5. Cross-trip confirmation token and email receipt scoping
         prep_a = await prepare_confirmation_email(ctx, "trip-alpha", "asha.rao@gmail.com")
@@ -234,6 +243,16 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
         assert pnr_a not in sent_b["text_body"]
         assert "asha.rao@gmail.com" not in sent_b["text_body"]
         assert "Alpha Cliff Resort" not in sent_b["text_body"]
+
+        # Trip A cannot reuse Trip B's confirmation email idempotency_key
+        with pytest.raises(ToolError) as exc_email_idem:
+            await send_confirmation_email(
+                ctx,
+                trip_id="trip-alpha",
+                confirmation_token=prep_a["confirmation_token"],
+                idempotency_key="k-send-beta",
+            )
+        assert "Idempotency conflict" in str(exc_email_idem.value)
 
         # 6. Verify Trip A and Trip B states remained completely independent
         final_a = await get_itinerary_and_ledger(ctx, "trip-alpha")
