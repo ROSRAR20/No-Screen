@@ -61,6 +61,24 @@ async def init_schema(db: aiosqlite.Connection) -> None:
         );
         """
     )
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS receipt_outbox (
+            outbox_id TEXT PRIMARY KEY,
+            trip_id TEXT NOT NULL,
+            booking_id TEXT NOT NULL,
+            recipient_email TEXT NOT NULL,
+            ics_payload TEXT NOT NULL,
+            receipt_text TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('PENDING', 'SENT', 'RENDERED_IN_SESSION', 'FAILED')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(booking_id, recipient_email),
+            FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
+        );
+        """
+    )
     await db.execute("PRAGMA journal_mode=WAL;")
     await db.execute("PRAGMA foreign_keys=ON;")
 
@@ -77,6 +95,7 @@ async def reset_demo_data(db: aiosqlite.Connection) -> dict[str, Any]:
     await db.executescript(
         """
         PRAGMA foreign_keys=OFF;
+        DROP TABLE IF EXISTS receipt_outbox;
         DROP TABLE IF EXISTS payments;
         DROP TABLE IF EXISTS trip_verifications;
         DROP TABLE IF EXISTS category_budgets;

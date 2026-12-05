@@ -32,7 +32,9 @@ from backend.decision import (
     search_top_three_options as _search_top_three_options,
 )
 from backend.emailer import (
+    drain_outbox_background_tasks as _drain_outbox_background_tasks,
     prepare_confirmation_email as _prepare_confirmation_email,
+    schedule_outbox_dispatch as _schedule_outbox_dispatch,
     send_confirmation_email as _send_confirmation_email,
     verify_confirmation_token as _verify_confirmation_token,
 )
@@ -86,6 +88,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     try:
         yield AppContext(db=db)
     finally:
+        await _drain_outbox_background_tasks()
         await db.close()
 
 
@@ -599,22 +602,32 @@ async def commit_hold(
     idempotency_key: Annotated[str, Field(description="Unique deterministic key so repeated confirmations never double-book.")],
     expected_version: Annotated[int, Field(description="Latest trip itinerary_version returned by hold_option.")],
     verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+    recipient_email: Annotated[str | None, Field(description="Optional confirmed recipient email to enqueue in receipt_outbox.")] = None,
 ) -> dict[str, Any]:
     """Finalize a HELD item into a CONFIRMED booking (Step 2 of two-step booking) and mint a unique PNR.
 
-    Requires a prior SUCCEEDED payment via simulate_payment; releases the hold, debits the ledger, increments itinerary_version, and returns the verified item (with PNR) and updated ledger summary.
+    Requires a prior SUCCEEDED payment via simulate_payment; releases the hold, debits the ledger, enqueues receipt_outbox atomically, increments itinerary_version, and returns the verified item (with PNR), receipt payload, and updated ledger summary.
     """
     try:
+        db = _get_db(ctx)
         res = await _commit_hold(
-            _get_db(ctx),
+            db,
             trip_id=trip_id,
             item_id=item_id,
             idempotency_key=idempotency_key,
             expected_version=expected_version,
             verification_code=verification_code,
+            recipient_email=recipient_email,
         )
         if res.get("success") is False:
             return res
+        outbox = res.get("receipt_outbox")
+        if (
+            outbox is not None
+            and outbox.get("status") == "PENDING"
+            and os.getenv("HIPB_OUTBOX_AUTO_DISPATCH", "0").strip() == "1"
+        ):
+            _schedule_outbox_dispatch(db, trip_id, outbox["outbox_id"])
         fee_bps = int(res["item"]["cancel_fee_bps"])
         res["cancellation_policy_text"] = (
             "Free cancellation"

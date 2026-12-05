@@ -532,7 +532,7 @@ async def _send_via_resend_https(
             "error": safe_err_detail,
             "recipient": to_email,
         }
-    except (OSError, socket.error) as err:
+    except (OSError, socket.error, asyncio.TimeoutError) as err:
         logger.warning(
             "[EMAIL] Network/socket unreachable (%s); delivering rendered confirmation in-session.",
             _redact_error_text(str(err)),
@@ -775,4 +775,218 @@ async def send_confirmation_email(
         result_payload["notice"] = (
             "Outbound SMTP port blocked by host; full receipt delivered in-session."
         )
+
+    outbox_status = (
+        "SENT"
+        if delivery_status == "DELIVERED"
+        else ("RENDERED_IN_SESSION" if delivery_status in ("RENDERED_IN_SESSION", "MOCKED_SENT", "DRY_RUN") else "FAILED")
+    )
+    async with begin_immediate(db):
+        await db.execute(
+            "UPDATE receipt_outbox SET status = ?, attempts = attempts + 1, updated_at = ? "
+            "WHERE trip_id = ? AND recipient_email = ? AND status IN ('PENDING', 'FAILED')",
+            (outbox_status, sent_at, trip_id, recipient_email),
+        )
     return result_payload
+
+
+async def get_trip_receipt_outbox(
+    db: aiosqlite.Connection,
+    trip_id: str,
+) -> list[dict[str, Any]]:
+    """Return all receipt_outbox entries strictly scoped to trip_id."""
+    await _fetch_trip(db, trip_id)
+    async with db.execute(
+        "SELECT outbox_id, trip_id, booking_id, recipient_email, ics_payload, "
+        "receipt_text, status, attempts, created_at, updated_at "
+        "FROM receipt_outbox WHERE trip_id = ? ORDER BY created_at ASC, outbox_id ASC",
+        (trip_id,),
+    ) as cur:
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def dispatch_outbox_item(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    outbox_id: str,
+) -> dict[str, Any]:
+    """Attempt non-blocking delivery for a single trip-scoped receipt_outbox record with safe fallback."""
+    await _fetch_trip(db, trip_id)
+    async with db.execute(
+        "SELECT outbox_id, trip_id, booking_id, recipient_email, ics_payload, "
+        "receipt_text, status, attempts, created_at, updated_at "
+        "FROM receipt_outbox WHERE outbox_id = ? AND trip_id = ?",
+        (outbox_id, trip_id),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        raise LedgerError(f"Outbox receipt {outbox_id} not found for trip {trip_id}")
+
+    rec = dict(row)
+    recipient = str(rec.get("recipient_email") or "").strip()
+    receipt_text = str(rec["receipt_text"])
+    ics_payload = str(rec["ics_payload"])
+
+    if rec["status"] in ("SENT", "RENDERED_IN_SESSION") or not recipient or "@" not in recipient:
+        return {
+            "outbox_id": rec["outbox_id"],
+            "trip_id": trip_id,
+            "booking_id": rec["booking_id"],
+            "recipient_email": recipient,
+            "status": rec["status"],
+            "delivery_status": "DELIVERED" if rec["status"] == "SENT" else "RENDERED_IN_SESSION",
+            "attempts": int(rec["attempts"]),
+            "rendered_receipt": receipt_text,
+            "ics_calendar": ics_payload,
+        }
+
+    try:
+        validated_email = _validate_recipient_email(recipient)
+    except LedgerError:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        async with begin_immediate(db):
+            await db.execute(
+                "UPDATE receipt_outbox SET status = 'RENDERED_IN_SESSION', attempts = attempts + 1, updated_at = ? "
+                "WHERE outbox_id = ? AND trip_id = ?",
+                (now_iso, outbox_id, trip_id),
+            )
+        return {
+            "outbox_id": rec["outbox_id"],
+            "trip_id": trip_id,
+            "booking_id": rec["booking_id"],
+            "recipient_email": recipient,
+            "status": "RENDERED_IN_SESSION",
+            "delivery_status": "RENDERED_IN_SESSION",
+            "attempts": int(rec["attempts"]) + 1,
+            "rendered_receipt": receipt_text,
+            "ics_calendar": ics_payload,
+        }
+
+    resend_key = (
+        os.environ["RESEND_API_KEY"].strip()
+        if "RESEND_API_KEY" in os.environ
+        else RESEND_API_KEY.strip()
+    )
+    mock_email_env = os.getenv("HIPB_MOCK_EMAIL", "").strip() == "1"
+    subject = f"Hear It, Pick It, Book It — Trip {trip_id} Booking Confirmation"
+    html_body = (
+        f"<html><body><h3>{html.escape(subject)}</h3>"
+        f"<pre>{html.escape(receipt_text)}</pre></body></html>"
+    )
+
+    if mock_email_env or not resend_key:
+        _mocked_sent_fallback(
+            trip_id=trip_id,
+            recipient_email=validated_email,
+            idempotency_key=outbox_id,
+            text_body=receipt_text,
+            ics_content=ics_payload,
+            reason="HIPB_MOCK_EMAIL=1" if mock_email_env else "RESEND_API_KEY_UNSET",
+        )
+        new_status = "RENDERED_IN_SESSION"
+        delivery_status = "RENDERED_IN_SESSION"
+        notice = "Receipt rendered in-session."
+    else:
+        dispatch = await _send_via_resend_https(
+            to_email=validated_email,
+            subject=subject,
+            html_body=html_body,
+            ics_content=ics_payload,
+            rendered_text=receipt_text,
+        )
+        delivery_status = str(dispatch["delivery_status"])
+        if delivery_status == "DELIVERED":
+            new_status = "SENT"
+            notice = "Confirmation receipt delivered."
+        elif delivery_status == "RENDERED_IN_SESSION":
+            new_status = "RENDERED_IN_SESSION"
+            notice = str(dispatch.get("notice") or "Full receipt delivered in-session.")
+        elif delivery_status == "MOCKED_SENT":
+            new_status = "RENDERED_IN_SESSION"
+            delivery_status = "RENDERED_IN_SESSION"
+            notice = "Receipt rendered in-session."
+        else:
+            new_status = "FAILED"
+            notice = _redact_error_text(str(dispatch.get("error") or "Delivery failed; retryable."))
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with begin_immediate(db):
+        await db.execute(
+            "UPDATE receipt_outbox SET status = ?, attempts = attempts + 1, updated_at = ? "
+            "WHERE outbox_id = ? AND trip_id = ?",
+            (new_status, now_iso, outbox_id, trip_id),
+        )
+
+    return {
+        "outbox_id": rec["outbox_id"],
+        "trip_id": trip_id,
+        "booking_id": rec["booking_id"],
+        "recipient_email": validated_email,
+        "status": new_status,
+        "delivery_status": delivery_status,
+        "attempts": int(rec["attempts"]) + 1,
+        "notice": notice,
+        "rendered_receipt": receipt_text,
+        "ics_calendar": ics_payload,
+    }
+
+
+async def dispatch_pending_outbox_for_trip(
+    db: aiosqlite.Connection,
+    trip_id: str,
+) -> list[dict[str, Any]]:
+    """Process all PENDING/retryable receipt_outbox rows strictly for trip_id."""
+    await _fetch_trip(db, trip_id)
+    async with db.execute(
+        "SELECT outbox_id FROM receipt_outbox "
+        "WHERE trip_id = ? AND status IN ('PENDING', 'FAILED') "
+        "ORDER BY created_at ASC, outbox_id ASC",
+        (trip_id,),
+    ) as cur:
+        rows = await cur.fetchall()
+    results = []
+    for row in rows:
+        results.append(await dispatch_outbox_item(db, trip_id, row["outbox_id"]))
+    return results
+
+
+_OUTBOX_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def schedule_outbox_dispatch(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    outbox_id: str,
+) -> asyncio.Task[Any] | None:
+    """Schedule non-blocking background outbox dispatch without failing if the loop or DB closes."""
+
+    async def _runner() -> None:
+        try:
+            await dispatch_outbox_item(db, trip_id, outbox_id)
+        except Exception as exc:
+            logger.debug(
+                "[EMAIL] Background outbox dispatch skipped/deferred trip_id=%s outbox_id=%s err=%s",
+                trip_id,
+                outbox_id,
+                _redact_error_text(str(exc)),
+            )
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_runner())
+    _OUTBOX_BG_TASKS.add(task)
+    task.add_done_callback(_OUTBOX_BG_TASKS.discard)
+    return task
+
+
+async def drain_outbox_background_tasks() -> None:
+    """Wait briefly or cancel outstanding background outbox tasks on server shutdown."""
+    if not _OUTBOX_BG_TASKS:
+        return
+    pending = list(_OUTBOX_BG_TASKS)
+    for task in pending:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)

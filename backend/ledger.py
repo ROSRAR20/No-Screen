@@ -216,6 +216,167 @@ def _mint_pnr(trip_id: str, item_id: str, category: str) -> str:
     return f"HIPB-{category[:3].upper()}-{code:04d}"
 
 
+def _format_utc_ics_stamp(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    except Exception:
+        return _utc_now().strftime("%Y%m%dT%H%M%SZ")
+
+
+def _ics_escape_field(text: str) -> str:
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+    )
+
+
+def _build_booking_outbox_payload(
+    *,
+    trip_id: str,
+    destination: str,
+    booking_id: str,
+    category: str,
+    title: str,
+    price_paise: int,
+    start_iso: str,
+    end_iso: str,
+    pnr: str,
+) -> tuple[str, str]:
+    """Build deterministic receipt_text and RFC 5545 .ics payload using strict integer paise."""
+    amt_int = int(price_paise)
+    amt_str = f"₹{format_rupees_decimal(amt_int)}"
+    receipt_text = "\n".join(
+        [
+            f"Trip ID: {trip_id}",
+            f"Destination: {destination}",
+            f"Booking ID: {booking_id}",
+            f"Category: {category}",
+            f"Item: {title}",
+            f"PNR: {pnr}",
+            f"Amount: {amt_str} ({amt_int} paise)",
+            f"Window: {start_iso} to {end_iso}",
+        ]
+    )
+    dtstamp = _utc_now().strftime("%Y%m%dT%H%M%SZ")
+    trigger = "-PT2H" if category in ("FLIGHT", "TRAIN", "BUS", "TRANSFER") else "-PT30M"
+    ics_lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Hear It Pick It Book It//SEED 2026//EN",
+        "METHOD:PUBLISH",
+        "CALSCALE:GREGORIAN",
+        "BEGIN:VEVENT",
+        f"UID:{trip_id}-{booking_id}@hearitpickitbookit",
+        f"DTSTAMP:{dtstamp}",
+        f"DTSTART:{_format_utc_ics_stamp(start_iso)}",
+        f"DTEND:{_format_utc_ics_stamp(end_iso)}",
+        f"SUMMARY:{_ics_escape_field(f'[{category}] {title} (PNR: {pnr})')}",
+        f"DESCRIPTION:{_ics_escape_field(f'Trip to {destination} | PNR: {pnr} | Amount: {amt_str}')}",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        f"DESCRIPTION:{_ics_escape_field('Upcoming: ' + title)}",
+        f"TRIGGER:{trigger}",
+        "END:VALARM",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    ]
+    return receipt_text, "\r\n".join(ics_lines) + "\r\n"
+
+
+async def _enqueue_receipt_outbox_in_tx(
+    db: aiosqlite.Connection,
+    *,
+    trip_id: str,
+    booking_id: str,
+    recipient_email: str,
+    receipt_text: str,
+    ics_payload: str,
+    status: str | None = None,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Idempotently enqueue a receipt_outbox row within an open BEGIN IMMEDIATE transaction."""
+    clean_email = str(recipient_email or "").strip()
+    if any(ord(ch) < 32 for ch in clean_email):
+        raise LedgerError("Invalid recipient_email control characters")
+
+    async with db.execute(
+        "SELECT outbox_id, trip_id, booking_id, recipient_email, ics_payload, "
+        "receipt_text, status, attempts, created_at, updated_at "
+        "FROM receipt_outbox WHERE booking_id = ? AND recipient_email = ?",
+        (booking_id, clean_email),
+    ) as cur:
+        existing = await cur.fetchone()
+
+    if existing is not None:
+        if existing["trip_id"] != trip_id:
+            raise IdempotencyConflictError("Outbox record belongs to a different trip")
+        out = dict(existing)
+        out["idempotent_replay"] = True
+        return out
+
+    eff_status = status or ("PENDING" if clean_email and "@" in clean_email else "RENDERED_IN_SESSION")
+    eff_now = now_iso or _utc_now().isoformat()
+    digest = hashlib.sha256(f"{trip_id}:{booking_id}:{clean_email}".encode("utf-8")).hexdigest()[:12].upper()
+    outbox_id = f"OUT-{digest}"
+
+    await db.execute(
+        "INSERT INTO receipt_outbox "
+        "(outbox_id, trip_id, booking_id, recipient_email, ics_payload, receipt_text, status, attempts, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        (
+            outbox_id,
+            trip_id,
+            booking_id,
+            clean_email,
+            ics_payload,
+            receipt_text,
+            eff_status,
+            eff_now,
+            eff_now,
+        ),
+    )
+    async with db.execute(
+        "SELECT outbox_id, trip_id, booking_id, recipient_email, ics_payload, "
+        "receipt_text, status, attempts, created_at, updated_at "
+        "FROM receipt_outbox WHERE outbox_id = ? AND trip_id = ?",
+        (outbox_id, trip_id),
+    ) as cur:
+        row = await cur.fetchone()
+    return dict(row)
+
+
+async def enqueue_receipt_outbox(
+    db: aiosqlite.Connection,
+    *,
+    trip_id: str,
+    booking_id: str,
+    recipient_email: str,
+    receipt_text: str,
+    ics_payload: str,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """Safely enqueue a trip-scoped receipt_outbox record inside BEGIN IMMEDIATE."""
+    async with begin_immediate(db):
+        await _fetch_trip(db, trip_id)
+        await _fetch_item(db, trip_id, booking_id)
+        return await _enqueue_receipt_outbox_in_tx(
+            db,
+            trip_id=trip_id,
+            booking_id=booking_id,
+            recipient_email=recipient_email,
+            receipt_text=receipt_text,
+            ics_payload=ics_payload,
+            status=status,
+        )
+
+
 async def _fetch_trip(db: aiosqlite.Connection, trip_id: str) -> dict[str, Any]:
     if not isinstance(trip_id, str) or not trip_id.strip():
         raise LedgerError("trip_id must be a non-empty string")
@@ -637,10 +798,15 @@ async def commit_hold(
     idempotency_key: str,
     expected_version: int,
     verification_code: str | None = None,
+    recipient_email: str | None = None,
 ) -> dict[str, Any]:
-    """Confirm a HELD item, minting a deterministic PNR and posting HOLD_RELEASE + BOOK_DEBIT."""
+    """Confirm a HELD item, minting a deterministic PNR, posting ledger entries, and enqueuing receipt_outbox."""
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise LedgerError("idempotency_key must be a non-empty string")
+    if recipient_email is not None and (
+        not isinstance(recipient_email, str) or any(ord(ch) < 32 for ch in recipient_email)
+    ):
+        raise LedgerError("recipient_email must be a valid single-line string")
     release_key = f"{idempotency_key}:HOLD_RELEASE"
     debit_key = f"{idempotency_key}:BOOK_DEBIT"
     now_dt = _utc_now()
@@ -648,6 +814,7 @@ async def commit_hold(
 
     expired_error: HoldExpiredError | None = None
     payment_required_result: dict[str, Any] | None = None
+    outbox_row: dict[str, Any] | None = None
     idempotent_replay = False
 
     async with begin_immediate(db):
@@ -753,6 +920,36 @@ async def commit_hold(
                             "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
                             (trip_id,),
                         )
+                        eff_email = recipient_email.strip() if recipient_email else ""
+                        if not eff_email:
+                            async with db.execute(
+                                "SELECT email FROM travelers WHERE trip_id = ? ORDER BY rowid ASC LIMIT 1",
+                                (trip_id,),
+                            ) as cur:
+                                trav_row = await cur.fetchone()
+                            if trav_row is not None and trav_row["email"]:
+                                eff_email = str(trav_row["email"]).strip()
+                        receipt_text, ics_payload = _build_booking_outbox_payload(
+                            trip_id=trip_id,
+                            destination=trip["destination"],
+                            booking_id=item_id,
+                            category=item["category"],
+                            title=item["title"],
+                            price_paise=int(item["price_paise"]),
+                            start_iso=item["start_iso"],
+                            end_iso=item["end_iso"],
+                            pnr=pnr,
+                        )
+                        outbox_row = await _enqueue_receipt_outbox_in_tx(
+                            db,
+                            trip_id=trip_id,
+                            booking_id=item_id,
+                            recipient_email=eff_email,
+                            receipt_text=receipt_text,
+                            ics_payload=ics_payload,
+                            status="PENDING" if eff_email and "@" in eff_email else "RENDERED_IN_SESSION",
+                            now_iso=now_iso,
+                        )
 
     if expired_error is not None:
         raise expired_error
@@ -762,7 +959,26 @@ async def commit_hold(
     item = await _fetch_item(db, trip_id, item_id)
     trip = await _fetch_trip(db, trip_id)
     summary = await get_ledger_summary(db, trip_id)
-    result = {"item": item, "itinerary_version": trip["itinerary_version"], "ledger": summary}
+    if outbox_row is None:
+        async with db.execute(
+            "SELECT outbox_id, trip_id, booking_id, recipient_email, ics_payload, "
+            "receipt_text, status, attempts, created_at, updated_at "
+            "FROM receipt_outbox WHERE trip_id = ? AND booking_id = ? "
+            "ORDER BY created_at ASC, outbox_id ASC LIMIT 1",
+            (trip_id, item_id),
+        ) as cur:
+            existing_outbox = await cur.fetchone()
+        if existing_outbox is not None:
+            outbox_row = dict(existing_outbox)
+    result: dict[str, Any] = {
+        "item": item,
+        "itinerary_version": trip["itinerary_version"],
+        "ledger": summary,
+    }
+    if outbox_row is not None:
+        result["receipt_outbox"] = outbox_row
+        result["rendered_receipt"] = outbox_row["receipt_text"]
+        result["ics_calendar"] = outbox_row["ics_payload"]
     if idempotent_replay:
         result["idempotent_replay"] = True
     return result
