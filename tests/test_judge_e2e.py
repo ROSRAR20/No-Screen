@@ -25,6 +25,7 @@ from backend.mcp_server import (
     reset_demo_data as mcp_reset_demo_data,
     search_top_three_options as mcp_search_top_three_options,
     set_item_participants as mcp_set_item_participants,
+    simulate_payment as mcp_simulate_payment,
 )
 
 
@@ -127,6 +128,7 @@ async def test_judge_full_e2e_simulation(db):
         expected_version=1,
     )
     assert flt_hold["itinerary_version"] == 2
+    await mcp_simulate_payment(ctx, "trip-judge-goa", "judge-flt-1", "UPI", "SUCCESS", "judge-pay-flt")
     flt_commit = await mcp_commit_hold(
         ctx,
         trip_id="trip-judge-goa",
@@ -154,6 +156,7 @@ async def test_judge_full_e2e_simulation(db):
     )
     assert htl_hold["item"]["start_iso"] == "2026-12-10T14:00:00+05:30"
     assert htl_hold["item"]["end_iso"] == "2026-12-12T11:00:00+05:30"
+    await mcp_simulate_payment(ctx, "trip-judge-goa", "judge-htl-1", "CARD", "SUCCESS", "judge-pay-htl")
     htl_commit = await mcp_commit_hold(
         ctx,
         trip_id="trip-judge-goa",
@@ -179,6 +182,7 @@ async def test_judge_full_e2e_simulation(db):
         expected_version=5,
     )
     assert act_hold["itinerary_version"] == 6
+    await mcp_simulate_payment(ctx, "trip-judge-goa", "judge-act-1", "NETBANKING", "SUCCESS", "judge-pay-act")
     act_commit = await mcp_commit_hold(
         ctx,
         trip_id="trip-judge-goa",

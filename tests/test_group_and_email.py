@@ -24,6 +24,7 @@ from backend.ledger import (
     create_trip,
     get_ledger_summary,
     hold_item,
+    simulate_payment,
 )
 from backend.mcp_server import (
     AppContext,
@@ -36,6 +37,7 @@ from backend.mcp_server import (
     send_confirmation_email as mcp_send_confirmation_email,
     set_category_budgets as mcp_set_category_budgets,
     set_item_participants as mcp_set_item_participants,
+    simulate_payment as mcp_simulate_payment,
 )
 
 
@@ -81,6 +83,7 @@ async def test_group_hamilton_split_uneven_weights_opt_out_and_cancel_fee(db):
         idempotency_key="hold-htl-grp",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-grp", "htl-grp", "UPI", "SUCCESS", "pay-htl-grp")
     await commit_hold(db, "trip-grp", "htl-grp", "commit-htl-grp", expected_version=2)
 
     # Activity where Meera (t3) opts out -> split across t1 (45) and t2 (35) only
@@ -98,6 +101,7 @@ async def test_group_hamilton_split_uneven_weights_opt_out_and_cancel_fee(db):
         idempotency_key="hold-act-grp",
         expected_version=3,
     )
+    await simulate_payment(db, "trip-grp", "act-grp", "UPI", "SUCCESS", "pay-act-grp")
     await commit_hold(db, "trip-grp", "act-grp", "commit-act-grp", expected_version=4)
     participants = await set_item_participants(db, "act-grp", ["t1", "t2"])
     assert participants == ["t1", "t2"]
@@ -117,6 +121,7 @@ async def test_group_hamilton_split_uneven_weights_opt_out_and_cancel_fee(db):
         idempotency_key="hold-act-c",
         expected_version=5,
     )
+    await simulate_payment(db, "trip-grp", "act-cancel-grp", "UPI", "SUCCESS", "pay-act-c")
     await commit_hold(db, "trip-grp", "act-cancel-grp", "commit-act-c", expected_version=6)
     await set_item_participants(db, "act-cancel-grp", ["t2", "t3"])
     await cancel_item(db, "trip-grp", "act-cancel-grp", "cancel-act-c", expected_version=7)
@@ -218,6 +223,7 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db, monkeypatch):
         idempotency_key="hold-flt-mail",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-mail", "flt-mail", "UPI", "SUCCESS", "pay-flt-mail")
     committed = await commit_hold(db, "trip-mail", "flt-mail", "commit-flt-mail", expected_version=2)
     pnr = committed["item"]["pnr"]
 
@@ -344,6 +350,7 @@ async def test_mcp_set_item_participants_by_name_and_idempotent_commit(db):
         idempotency_key="hold-htl-opt",
         expected_version=1,
     )
+    await mcp_simulate_payment(ctx, "trip-opt", "htl-opt", "UPI", "SUCCESS", "pay-htl-opt")
     first_commit = await mcp_commit_hold(ctx, "trip-opt", "htl-opt", "commit-htl-opt", expected_version=2)
     second_commit = await mcp_commit_hold(ctx, "trip-opt", "htl-opt", "commit-htl-opt", expected_version=2)
     assert first_commit["item"]["pnr"] == second_commit["item"]["pnr"]
@@ -364,6 +371,7 @@ async def test_mcp_set_item_participants_by_name_and_idempotent_commit(db):
         idempotency_key="hold-act-opt",
         expected_version=3,
     )
+    await mcp_simulate_payment(ctx, "trip-opt", "act-opt", "UPI", "SUCCESS", "pay-act-opt")
     await mcp_commit_hold(ctx, "trip-opt", "act-opt", "commit-act-opt", expected_version=4)
 
     part_res = await mcp_set_item_participants(
@@ -467,6 +475,7 @@ async def test_cap_and_redistribute_water_filling_group_split(db):
         idempotency_key="hold-wf",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-wf", "htl-wf", "UPI", "SUCCESS", "pay-wf")
     await commit_hold(db, "trip-wf", "htl-wf", "commit-wf", expected_version=2)
 
     split_dict = await mcp_compute_group_split(

@@ -29,6 +29,7 @@ from backend.mcp_server import (
     send_confirmation_email,
     set_category_budgets,
     set_item_participants,
+    simulate_payment,
 )
 
 
@@ -100,6 +101,15 @@ async def test_valid_trip_verification_flow_and_no_secret_exposure(tmp_path):
         assert held["hold_id"] == "item-ver-1"
         assert code not in str(held)
 
+        await simulate_payment(
+            ctx,
+            trip_id="trip-ver-1",
+            hold_id="item-ver-1",
+            payment_method="UPI",
+            scenario="SUCCESS",
+            idempotency_key="k-pay-ver-1",
+            verification_code=code,
+        )
         committed = await commit_hold(
             ctx,
             trip_id="trip-ver-1",

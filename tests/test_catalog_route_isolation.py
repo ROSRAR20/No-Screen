@@ -205,6 +205,7 @@ async def test_mcp_search_and_hold_convenience_flight_records_blr_never_cok(db):
         get_itinerary_and_ledger as mcp_get_itinerary_and_ledger,
         hold_option as mcp_hold_option,
         search_top_three_options as mcp_search_top_three_options,
+        simulate_payment as mcp_simulate_payment,
     )
 
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
@@ -339,6 +340,7 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
         get_itinerary_and_ledger as mcp_get_itinerary_and_ledger,
         hold_option as mcp_hold_option,
         search_top_three_options as mcp_search_top_three_options,
+        simulate_payment as mcp_simulate_payment,
     )
 
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
@@ -372,6 +374,7 @@ async def test_mcp_hold_option_return_flight_bom_to_blr_preserves_direction(db):
         idempotency_key="hold-bom-out",
         expected_version=1,
     )
+    await mcp_simulate_payment(ctx, "trip-bom-ret", out_opt["option_id"], "UPI", "SUCCESS", "pay-bom-out")
     await mcp_commit_hold(ctx, "trip-bom-ret", out_opt["option_id"], "commit-bom-out", expected_version=2)
 
     # Search return BOM -> BLR on Dec 16 afternoon and hold IX-415

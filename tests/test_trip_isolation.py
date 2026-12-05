@@ -27,6 +27,7 @@ from backend.mcp_server import (
     send_confirmation_email,
     set_category_budgets,
     set_item_participants,
+    simulate_payment,
 )
 
 
@@ -53,7 +54,7 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
                     "name": "Asha Rao",
                     "email": "asha.rao@gmail.com",
                     "split_weight": 2,
-                    "max_personal_budget_paise": 1500000,
+                    "max_personal_budget_paise": 2000000,
                 }
             ],
         )
@@ -66,7 +67,7 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
                     "name": "Vikram Nair",
                     "email": "vikram.nair@gmail.com",
                     "split_weight": 1,
-                    "max_personal_budget_paise": 800000,
+                    "max_personal_budget_paise": 1000000,
                 }
             ],
         )
@@ -138,6 +139,7 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
         assert "trip-alpha" not in str(exc_cancel_held.value)
 
         # Confirm both holds on their respective owning trips
+        await simulate_payment(ctx, "trip-alpha", hold_a_id, "UPI", "SUCCESS", "k-pay-alpha-1")
         conf_a = await commit_hold(
             ctx,
             trip_id="trip-alpha",
@@ -145,6 +147,7 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
             idempotency_key="k-commit-alpha-1",
             expected_version=2,
         )
+        await simulate_payment(ctx, "trip-beta", "hold-beta-1", "UPI", "SUCCESS", "k-pay-beta-1")
         conf_b = await commit_hold(
             ctx,
             trip_id="trip-beta",
@@ -194,10 +197,10 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
         split_b = await compute_group_split(ctx, "trip-beta")
         assert [t["traveler_id"] for t in split_a["travelers"]] == ["trav-alpha-1"]
         assert split_a["travelers"][0]["email"] == "asha.rao@gmail.com"
-        assert split_a["travelers"][0]["max_personal_budget_paise"] == 1500000
+        assert split_a["travelers"][0]["max_personal_budget_paise"] == 2000000
         assert [t["traveler_id"] for t in split_b["travelers"]] == ["trav-beta-1"]
         assert split_b["travelers"][0]["email"] == "vikram.nair@gmail.com"
-        assert split_b["travelers"][0]["max_personal_budget_paise"] == 800000
+        assert split_b["travelers"][0]["max_personal_budget_paise"] == 1000000
 
         # Trip B cannot steal Trip A's traveler_id or attach Trip B's traveler to Trip A's item
         with pytest.raises(ToolError):

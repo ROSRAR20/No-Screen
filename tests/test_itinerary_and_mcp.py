@@ -15,7 +15,7 @@ from backend.itinerary import (
     get_itinerary_and_ledger,
     preview_itinerary_change,
 )
-from backend.ledger import BudgetExceededError, StaleVersionError, commit_hold, create_trip, hold_item
+from backend.ledger import BudgetExceededError, StaleVersionError, commit_hold, create_trip, hold_item, simulate_payment
 from backend.mcp_server import (
     AppContext,
     create_trip as mcp_create_trip,
@@ -24,6 +24,7 @@ from backend.mcp_server import (
     hold_option as mcp_hold_option,
     mcp,
     search_top_three_options as mcp_search_top_three_options,
+    simulate_payment as mcp_simulate_payment,
 )
 
 
@@ -61,6 +62,7 @@ async def test_mind_change_1_flight_upgrade(db):
         idempotency_key="hold-flt-1",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-mc1", "flt-1", "UPI", "SUCCESS", "pay-flt-1")
     await commit_hold(db, "trip-mc1", "flt-1", "commit-flt-1", expected_version=2)
 
     preview = await preview_itinerary_change(
@@ -124,6 +126,7 @@ async def test_mind_change_2_shorten_hotel_orphaned_dependency(db):
         idempotency_key="hold-htl-1",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-mc2", "htl-1", "UPI", "SUCCESS", "pay-htl-1")
     await commit_hold(db, "trip-mc2", "htl-1", "commit-htl-1", expected_version=2)
 
     # Activity on night 3 (Dec 12 19:00 -> 21:00)
@@ -141,6 +144,7 @@ async def test_mind_change_2_shorten_hotel_orphaned_dependency(db):
         idempotency_key="hold-act-3",
         expected_version=3,
     )
+    await simulate_payment(db, "trip-mc2", "act-night3", "UPI", "SUCCESS", "pay-act-3")
     await commit_hold(db, "trip-mc2", "act-night3", "commit-act-3", expected_version=4)
 
     # Shorten hotel to 2 nights: Dec 10 14:00 -> Dec 12 11:00 (400,000 paise)
@@ -190,6 +194,7 @@ async def test_budget_ceiling_hidden_fee_trap(db):
         idempotency_key="hold-trap",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-trap", "flt-trap", "UPI", "SUCCESS", "pay-trap")
     await commit_hold(db, "trip-trap", "flt-trap", "commit-trap", expected_version=2)
 
     with pytest.raises(BudgetExceededError) as exc_info:
@@ -220,6 +225,7 @@ async def test_stale_preview_hash_and_version_rejected(db):
         idempotency_key="hold-stale",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-stale", "htl-stale", "UPI", "SUCCESS", "pay-stale")
     await commit_hold(db, "trip-stale", "htl-stale", "commit-stale", expected_version=2)
 
     preview = await preview_itinerary_change(db, "trip-stale", "htl-stale", new_price_paise=450_000)
@@ -258,6 +264,7 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         "search_top_three_options",
         "record_rejection_note",
         "hold_option",
+        "simulate_payment",
         "commit_hold",
         "preview_itinerary_change",
         "apply_itinerary_change",
@@ -351,6 +358,7 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
     )
     assert five_hold["cancellation_policy_text"] == "5% cancellation fee"
 
+    await mcp_simulate_payment(ctx, "trip-mcp", "mcp-flt-1", "UPI", "SUCCESS", "mcp-pay-1")
     commit_res = await mcp_commit_hold(ctx, "trip-mcp", "mcp-flt-1", "mcp-commit-1", expected_version=4)
     assert commit_res["item"]["status"] == "CONFIRMED"
 
@@ -394,6 +402,7 @@ async def test_transit_arrival_shift_flags_transfer_pickup_adjustment(db):
         idempotency_key="hold-trn-1",
         expected_version=1,
     )
+    await simulate_payment(db, "trip-trf", "trn-1", "UPI", "SUCCESS", "pay-trn-1")
     await commit_hold(db, "trip-trf", "trn-1", "commit-trn-1", expected_version=2)
 
     await hold_item(
@@ -410,6 +419,7 @@ async def test_transit_arrival_shift_flags_transfer_pickup_adjustment(db):
         idempotency_key="hold-trf-shift",
         expected_version=3,
     )
+    await simulate_payment(db, "trip-trf", "trf-1", "UPI", "SUCCESS", "pay-trf-shift")
     await commit_hold(db, "trip-trf", "trf-1", "commit-trf-shift", expected_version=4)
 
     preview = await preview_itinerary_change(
@@ -476,6 +486,7 @@ async def test_hotel_checkin_checkout_normalization_and_late_flight_alignment(db
         idempotency_key="hold-flt-late",
         expected_version=2,
     )
+    await simulate_payment(db, "trip-norm", "flt-late", "UPI", "SUCCESS", "pay-flt-late")
     await commit_hold(db, "trip-norm", "flt-late", "commit-flt-late", expected_version=3)
 
     h2 = await hold_item(
@@ -516,6 +527,7 @@ async def test_commit_hold_returns_cancellation_policy_text(db):
         idempotency_key="hold-pol-0",
         expected_version=1,
     )
+    await mcp_simulate_payment(ctx, "trip-pol", "pol-0", "UPI", "SUCCESS", "pay-pol-0")
     c0 = await mcp_commit_hold(ctx, "trip-pol", "pol-0", "commit-pol-0", expected_version=2)
     assert c0["cancellation_policy_text"] == "Free cancellation"
 
@@ -533,6 +545,7 @@ async def test_commit_hold_returns_cancellation_policy_text(db):
         idempotency_key="hold-pol-500",
         expected_version=3,
     )
+    await mcp_simulate_payment(ctx, "trip-pol", "pol-500", "UPI", "SUCCESS", "pay-pol-500")
     c5 = await mcp_commit_hold(ctx, "trip-pol", "pol-500", "commit-pol-500", expected_version=4)
     assert c5["cancellation_policy_text"] == "5% cancellation fee"
 

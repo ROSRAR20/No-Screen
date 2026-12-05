@@ -61,6 +61,7 @@ from backend.ledger import (
     hold_item as _hold_item,
     reject_government_id_fields as _reject_government_id_fields,
     set_category_budgets as _set_category_budgets,
+    simulate_payment as _simulate_payment,
     verify_trip_code as _verify_trip_code,
 )
 from mcp.server.transport_security import TransportSecuritySettings
@@ -97,7 +98,7 @@ mcp = MCPServer(
         "- Mandatory Rule: Before searching for outbound transport (FLIGHT, TRAIN, BUS), you MUST explicitly "
         "ask the user whether they want to depart on the trip start date (morning/afternoon/evening) or the evening before.\n"
         "- Follow the required sequence: create_trip -> add_travelers -> "
-        "search_top_three_options -> hold_option -> commit_hold.\n"
+        "search_top_three_options -> hold_option -> simulate_payment -> commit_hold.\n"
         "- All monetary amounts are exact integer paise (1 INR = 100 paise).\n"
         "- Always surface cancellation_policy_text to the user before or upon confirming any booking.\n"
         "- For round trips, search and book the return leg (destination -> origin on end_date) "
@@ -558,6 +559,39 @@ async def hold_option(
         openWorldHint=False,
     )
 )
+async def simulate_payment(
+    ctx: Context,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    hold_id: Annotated[str, Field(description="Active HELD item_id / hold_id returned by hold_option.")],
+    payment_method: Annotated[str, Field(description="Payment method: UPI, CARD, or NETBANKING.")] = "UPI",
+    scenario: Annotated[str, Field(description="Simulated gateway outcome: SUCCESS, DECLINED_INSUFFICIENT_FUNDS, or TIMEOUT.")] = "SUCCESS",
+    idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to avoid duplicate payment records on retries.")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+) -> dict[str, Any]:
+    """Authorize an integer-paise simulated payment for an active hold before commit_hold."""
+    try:
+        res = await _simulate_payment(
+            _get_db(ctx),
+            trip_id=trip_id,
+            hold_id=hold_id,
+            payment_method=payment_method,
+            scenario=scenario,
+            idempotency_key=idempotency_key,
+            verification_code=verification_code,
+        )
+        return _sanitize_rupee_fields(res)
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 async def commit_hold(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
@@ -568,7 +602,7 @@ async def commit_hold(
 ) -> dict[str, Any]:
     """Finalize a HELD item into a CONFIRMED booking (Step 2 of two-step booking) and mint a unique PNR.
 
-    Releases the hold, debits the ledger, increments itinerary_version, and returns the verified item (with PNR) and updated ledger summary.
+    Requires a prior SUCCEEDED payment via simulate_payment; releases the hold, debits the ledger, increments itinerary_version, and returns the verified item (with PNR) and updated ledger summary.
     """
     try:
         res = await _commit_hold(
@@ -579,6 +613,8 @@ async def commit_hold(
             expected_version=expected_version,
             verification_code=verification_code,
         )
+        if res.get("success") is False:
+            return res
         fee_bps = int(res["item"]["cancel_fee_bps"])
         res["cancellation_policy_text"] = (
             "Free cancellation"

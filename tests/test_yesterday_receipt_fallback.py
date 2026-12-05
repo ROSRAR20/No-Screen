@@ -6,7 +6,7 @@ import pytest
 
 from backend import emailer
 from backend.db import init_db
-from backend.ledger import commit_hold, create_trip, hold_item
+from backend.ledger import commit_hold, create_trip, hold_item, simulate_payment
 
 
 @pytest.mark.asyncio
@@ -37,6 +37,14 @@ async def test_emailer_falls_back_to_in_session_receipt_on_network_error(tmp_pat
             ttl_seconds=300,
             idempotency_key="hold-yest-rcpt",
             expected_version=1,
+        )
+        await simulate_payment(
+            db,
+            trip_id=trip_id,
+            hold_id="FLI:BOM:BLR:2026-12-16:IX-415",
+            payment_method="UPI",
+            scenario="SUCCESS",
+            idempotency_key="pay-yest-rcpt",
         )
         confirmed = await commit_hold(
             db,

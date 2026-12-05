@@ -32,6 +32,7 @@ from backend.mcp_server import (
     record_rejection_note,
     send_confirmation_email,
     set_item_participants,
+    simulate_payment,
 )
 from voice.agent import _redact_transcript_pii
 
@@ -60,7 +61,7 @@ async def test_cross_trip_isolation_holds_itinerary_and_travelers(tmp_path):
                     "name": "Alice Secret",
                     "email": "alice.secret@gmail.com",
                     "split_weight": 1,
-                    "max_personal_budget_paise": 900000,
+                    "max_personal_budget_paise": 1500000,
                     "preferences": {"seat": "window"},
                 }
             ],
@@ -95,6 +96,7 @@ async def test_cross_trip_isolation_holds_itinerary_and_travelers(tmp_path):
         )
         assert held["itinerary_version"] == 2
 
+        await simulate_payment(ctx, "trip-a", "item-a1", "UPI", "SUCCESS", "k-pay-a1")
         committed = await commit_hold(
             ctx,
             trip_id="trip-a",
@@ -123,7 +125,7 @@ async def test_cross_trip_isolation_holds_itinerary_and_travelers(tmp_path):
         travelers_a = await _fetch_travelers(db, "trip-a")
         assert len(travelers_a) == 1
         assert travelers_a[0]["email"] == "alice.secret@gmail.com"
-        assert travelers_a[0]["max_personal_budget_paise"] == 900000
+        assert travelers_a[0]["max_personal_budget_paise"] == 1500000
 
         # 2. Trip A cannot attach Trip B's traveler to item-a1
         with pytest.raises(ToolError) as exc_part:
@@ -308,6 +310,7 @@ async def test_safe_logging_and_ephemeral_token_secret(tmp_path, caplog):
             idempotency_key="k-hold-log",
             expected_version=1,
         )
+        await simulate_payment(ctx, "trip-log-1", "item-log-1", "UPI", "SUCCESS", "k-pay-log")
         await commit_hold(ctx, "trip-log-1", "item-log-1", "k-commit-log", 2)
         prep = await prepare_confirmation_email(ctx, "trip-log-1", "priya.confidential@gmail.com")
 

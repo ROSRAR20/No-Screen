@@ -20,6 +20,7 @@ from backend.ledger import (
     get_ledger_summary,
     hamilton_split,
     hold_item,
+    simulate_payment,
 )
 
 
@@ -71,6 +72,17 @@ async def test_full_lifecycle_and_cancel_fee(db):
     assert hold_res["itinerary_version"] == 2
     assert hold_res["ledger"]["active_holds_paise"] == flight_price
     assert hold_res["ledger"]["available_paise"] == budget - flight_price
+
+    pay_res = await simulate_payment(
+        db,
+        trip_id="trip-1",
+        hold_id="item-flight-1",
+        payment_method="UPI",
+        scenario="SUCCESS",
+        idempotency_key="pay-1",
+    )
+    assert pay_res["success"] is True
+    assert pay_res["amount_paise"] == flight_price
 
     commit_res = await commit_hold(
         db,
@@ -300,6 +312,7 @@ async def test_bulletproof_idempotent_hold_and_commit_different_keys(db):
     assert h2["ledger"]["active_holds_paise"] == 450_000
     assert h2["itinerary_version"] == h1["itinerary_version"] == 2
 
+    await simulate_payment(db, "trip-replay", "flt-replay", "UPI", "SUCCESS", "pay-replay-1")
     c1 = await commit_hold(db, "trip-replay", "flt-replay", "commit-key-1", expected_version=2)
     c2 = await commit_hold(db, "trip-replay", "flt-replay", "commit-key-2", expected_version=2)
     assert c2.get("idempotent_replay") is True

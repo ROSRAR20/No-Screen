@@ -143,7 +143,7 @@ async def test_email_network_unreachable_and_sandbox_rendered_in_session(tmp_pat
     """OSError(101, Network is unreachable) and HTTP 403 sandbox errors return RENDERED_IN_SESSION."""
     from types import SimpleNamespace
     from backend.db import init_db
-    from backend.ledger import commit_hold, create_trip, hold_item
+    from backend.ledger import commit_hold, create_trip, hold_item, simulate_payment
     from backend.mcp_server import (
         AppContext,
         prepare_confirmation_email as mcp_prepare_confirmation_email,
@@ -215,6 +215,7 @@ async def test_email_network_unreachable_and_sandbox_rendered_in_session(tmp_pat
             idempotency_key="h-net",
             expected_version=1,
         )
+        await simulate_payment(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "UPI", "SUCCESS", "pay-net")
         await commit_hold(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "c-net", expected_version=2)
         prep = await mcp_prepare_confirmation_email(ctx, "trip-net", "alden@gmail.com")
         with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):

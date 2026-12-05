@@ -7,6 +7,7 @@ import hmac
 import json
 import re
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -17,6 +18,8 @@ from backend.catalog import normalize_category
 from backend.db import begin_immediate
 
 VALID_BUDGET_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
+VALID_PAYMENT_METHODS = ("UPI", "CARD", "NETBANKING")
+VALID_PAYMENT_SCENARIOS = ("SUCCESS", "DECLINED_INSUFFICIENT_FUNDS", "TIMEOUT")
 
 
 def format_rupees_decimal(paise: int) -> str:
@@ -644,6 +647,7 @@ async def commit_hold(
     now_iso = now_dt.isoformat()
 
     expired_error: HoldExpiredError | None = None
+    payment_required_result: dict[str, Any] | None = None
     idempotent_replay = False
 
     async with begin_immediate(db):
@@ -697,44 +701,63 @@ async def commit_hold(
                         f"Hold for item {item_id} expired at {expires_at}"
                     )
                 else:
-                    pnr = _mint_pnr(trip_id, item_id, item["category"])
-                    await db.execute(
-                        "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ? AND trip_id = ?",
-                        (pnr, item_id, trip_id),
-                    )
-                    await db.execute(
-                        "INSERT INTO ledger_entries "
-                        "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                        "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
-                        (
-                            trip_id,
-                            item_id,
-                            release_key,
-                            item["price_paise"],
-                            f"Release hold for {item_id}",
-                            now_iso,
-                        ),
-                    )
-                    await db.execute(
-                        "INSERT INTO ledger_entries "
-                        "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
-                        "VALUES (?, ?, ?, 'BOOK_DEBIT', ?, ?, ?)",
-                        (
-                            trip_id,
-                            item_id,
-                            debit_key,
-                            item["price_paise"],
-                            f"Confirm booking {pnr}",
-                            now_iso,
-                        ),
-                    )
-                    await db.execute(
-                        "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
-                        (trip_id,),
-                    )
+                    async with db.execute(
+                        "SELECT payment_id, amount_paise FROM payments "
+                        "WHERE hold_id = ? AND trip_id = ? AND status = 'SUCCEEDED' "
+                        "ORDER BY created_at DESC LIMIT 1",
+                        (item_id, trip_id),
+                    ) as cur:
+                        pay_row = await cur.fetchone()
+                    if pay_row is None or int(pay_row["amount_paise"]) != int(item["price_paise"]):
+                        payment_required_result = {
+                            "success": False,
+                            "error": "PAYMENT_REQUIRED",
+                            "message": (
+                                "Cannot commit booking without an authorized payment. "
+                                "Call simulate_payment first."
+                            ),
+                        }
+                    else:
+                        pnr = _mint_pnr(trip_id, item_id, item["category"])
+                        await db.execute(
+                            "UPDATE itinerary_items SET status = 'CONFIRMED', pnr = ? WHERE item_id = ? AND trip_id = ?",
+                            (pnr, item_id, trip_id),
+                        )
+                        await db.execute(
+                            "INSERT INTO ledger_entries "
+                            "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                            "VALUES (?, ?, ?, 'HOLD_RELEASE', ?, ?, ?)",
+                            (
+                                trip_id,
+                                item_id,
+                                release_key,
+                                item["price_paise"],
+                                f"Release hold for {item_id}",
+                                now_iso,
+                            ),
+                        )
+                        await db.execute(
+                            "INSERT INTO ledger_entries "
+                            "(trip_id, item_id, idempotency_key, entry_type, amount_paise, note, created_at) "
+                            "VALUES (?, ?, ?, 'BOOK_DEBIT', ?, ?, ?)",
+                            (
+                                trip_id,
+                                item_id,
+                                debit_key,
+                                item["price_paise"],
+                                f"Confirm booking {pnr}",
+                                now_iso,
+                            ),
+                        )
+                        await db.execute(
+                            "UPDATE trips SET itinerary_version = itinerary_version + 1 WHERE trip_id = ?",
+                            (trip_id,),
+                        )
 
     if expired_error is not None:
         raise expired_error
+    if payment_required_result is not None:
+        return payment_required_result
 
     item = await _fetch_item(db, trip_id, item_id)
     trip = await _fetch_trip(db, trip_id)
@@ -855,3 +878,237 @@ def hamilton_split(total_paise: int, weights: dict[str, int]) -> dict[str, int]:
 
     assert sum(result.values()) == total_paise
     return result
+
+
+async def simulate_payment(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    hold_id: str,
+    payment_method: str = "UPI",
+    scenario: str = "SUCCESS",
+    idempotency_key: str | None = None,
+    verification_code: str | None = None,
+) -> dict[str, Any]:
+    """Simulate an integer-paise payment authorization for an active trip hold inside BEGIN IMMEDIATE."""
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        return {"success": False, "error": "TRIP_NOT_FOUND", "message": "trip_id must be non-empty."}
+
+    if idempotency_key is not None and (
+        not isinstance(idempotency_key, str) or not idempotency_key.strip()
+    ):
+        raise LedgerError("idempotency_key must be a non-empty string when provided")
+
+    clean_key = idempotency_key.strip() if idempotency_key is not None else None
+    method_norm = str(payment_method).strip().upper()
+    scenario_norm = str(scenario).strip().upper()
+    now_iso = _utc_now().isoformat()
+
+    async with begin_immediate(db):
+        async with db.execute(
+            "SELECT trip_id, destination, budget_paise FROM trips WHERE trip_id = ?",
+            (trip_id,),
+        ) as cur:
+            trip_row = await cur.fetchone()
+        if trip_row is None:
+            return {"success": False, "error": "TRIP_NOT_FOUND", "message": f"Trip not found: {trip_id}"}
+
+        await verify_trip_code(db, trip_id, verification_code)
+
+        if clean_key is not None:
+            async with db.execute(
+                "SELECT payment_id, trip_id, hold_id, amount_paise, payment_method, status, idempotency_key, created_at "
+                "FROM payments WHERE idempotency_key = ?",
+                (clean_key,),
+            ) as cur:
+                existing_pay = await cur.fetchone()
+            if existing_pay is not None:
+                if existing_pay["trip_id"] != trip_id or existing_pay["hold_id"] != hold_id:
+                    raise IdempotencyConflictError(
+                        "Payment idempotency_key reused for a different trip or hold"
+                    )
+                cached_amount = int(existing_pay["amount_paise"])
+                cached_status = str(existing_pay["status"])
+                cached_payload: dict[str, Any] = {
+                    "success": cached_status == "SUCCEEDED",
+                    "idempotent_replay": True,
+                    "payment_id": existing_pay["payment_id"],
+                    "trip_id": existing_pay["trip_id"],
+                    "hold_id": existing_pay["hold_id"],
+                    "amount_paise": cached_amount,
+                    "amount_rupees": format_rupees_decimal(cached_amount),
+                    "payment_method": existing_pay["payment_method"],
+                    "status": cached_status,
+                    "idempotency_key": existing_pay["idempotency_key"],
+                    "created_at": existing_pay["created_at"],
+                }
+                if cached_status == "DECLINED":
+                    cached_payload["error"] = "DECLINED_INSUFFICIENT_FUNDS"
+                    cached_payload["message"] = (
+                        "Payment was declined due to insufficient funds. "
+                        "Try another payment method or select a lower-cost option."
+                    )
+                elif cached_status == "FAILED":
+                    cached_payload["error"] = "PAYMENT_TIMEOUT"
+                    cached_payload["message"] = (
+                        "Simulated payment gateway timeout. Retry with a fresh attempt."
+                    )
+                else:
+                    cached_payload["message"] = "Payment authorized. Call commit_hold to finalize booking."
+                return cached_payload
+
+        if not isinstance(hold_id, str) or not hold_id.strip():
+            return {
+                "success": False,
+                "error": "HOLD_NOT_FOUND",
+                "message": "hold_id must be a non-empty string.",
+            }
+
+        async with db.execute(
+            "SELECT item_id, trip_id, category, title, status, price_paise, hold_expires_at "
+            "FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
+            (hold_id, trip_id),
+        ) as cur:
+            item_row = await cur.fetchone()
+
+        if item_row is None:
+            return {
+                "success": False,
+                "error": "HOLD_NOT_FOUND",
+                "message": f"Hold {hold_id} not found for trip {trip_id}.",
+            }
+        if item_row["status"] != "HELD":
+            return {
+                "success": False,
+                "error": "HOLD_NOT_ACTIVE",
+                "message": f"Hold {hold_id} has status {item_row['status']} and cannot be paid.",
+            }
+        expires_at = item_row["hold_expires_at"]
+        if expires_at is None or _utc_now() >= datetime.fromisoformat(expires_at):
+            return {
+                "success": False,
+                "error": "HOLD_EXPIRED",
+                "message": f"Hold {hold_id} has expired. Place a new hold first.",
+            }
+
+        if method_norm not in VALID_PAYMENT_METHODS:
+            return {
+                "success": False,
+                "error": "INVALID_PAYMENT_METHOD",
+                "message": f"payment_method must be one of {', '.join(VALID_PAYMENT_METHODS)}.",
+            }
+
+        amount_paise = int(item_row["price_paise"])
+        summary = await get_ledger_summary(db, trip_id)
+        if summary["available_paise"] < 0 or amount_paise > int(summary["budget_paise"]):
+            return {
+                "success": False,
+                "error": "BUDGET_EXCEEDED",
+                "message": "Held item price violates trip budget limits.",
+            }
+
+        async with db.execute(
+            "SELECT t.traveler_id, t.max_personal_budget_paise "
+            "FROM item_participants ip "
+            "JOIN travelers t ON t.traveler_id = ip.traveler_id "
+            "WHERE ip.item_id = ? AND t.trip_id = ?",
+            (hold_id, trip_id),
+        ) as cur:
+            participant_rows = await cur.fetchall()
+        if not participant_rows:
+            async with db.execute(
+                "SELECT traveler_id, max_personal_budget_paise FROM travelers WHERE trip_id = ?",
+                (trip_id,),
+            ) as cur:
+                participant_rows = await cur.fetchall()
+
+        if participant_rows and all(
+            r["max_personal_budget_paise"] is not None for r in participant_rows
+        ):
+            combined_caps = sum(int(r["max_personal_budget_paise"]) for r in participant_rows)
+            if amount_paise > combined_caps:
+                return {
+                    "success": False,
+                    "error": "PERSONAL_CAP_EXCEEDED",
+                    "message": "Held item price exceeds participating travelers' personal budget caps.",
+                }
+
+        if scenario_norm not in VALID_PAYMENT_SCENARIOS:
+            return {
+                "success": False,
+                "error": "INVALID_SCENARIO",
+                "message": f"scenario must be one of {', '.join(VALID_PAYMENT_SCENARIOS)}.",
+            }
+
+        payment_id = f"PAY-{uuid.uuid4().hex[:12].upper()}"
+        if scenario_norm == "SUCCESS":
+            status_val = "SUCCEEDED"
+        elif scenario_norm == "DECLINED_INSUFFICIENT_FUNDS":
+            status_val = "DECLINED"
+        else:
+            status_val = "FAILED"
+
+        await db.execute(
+            "INSERT INTO payments "
+            "(payment_id, trip_id, hold_id, amount_paise, payment_method, status, idempotency_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                payment_id,
+                trip_id,
+                hold_id,
+                amount_paise,
+                method_norm,
+                status_val,
+                clean_key,
+                now_iso,
+            ),
+        )
+
+    if status_val == "SUCCEEDED":
+        return {
+            "success": True,
+            "payment_id": payment_id,
+            "trip_id": trip_id,
+            "hold_id": hold_id,
+            "amount_paise": amount_paise,
+            "amount_rupees": format_rupees_decimal(amount_paise),
+            "payment_method": method_norm,
+            "status": "SUCCEEDED",
+            "idempotency_key": clean_key,
+            "created_at": now_iso,
+            "message": "Payment authorized. Call commit_hold to finalize booking and issue PNR.",
+        }
+    if status_val == "DECLINED":
+        return {
+            "success": False,
+            "error": "DECLINED_INSUFFICIENT_FUNDS",
+            "payment_id": payment_id,
+            "trip_id": trip_id,
+            "hold_id": hold_id,
+            "amount_paise": amount_paise,
+            "amount_rupees": format_rupees_decimal(amount_paise),
+            "payment_method": method_norm,
+            "status": "DECLINED",
+            "idempotency_key": clean_key,
+            "created_at": now_iso,
+            "message": (
+                "Payment was declined due to insufficient funds. Hold remains intact; "
+                "ask the customer to try another payment method or pick a lower-cost option."
+            ),
+        }
+    return {
+        "success": False,
+        "error": "PAYMENT_TIMEOUT",
+        "payment_id": payment_id,
+        "trip_id": trip_id,
+        "hold_id": hold_id,
+        "amount_paise": amount_paise,
+        "amount_rupees": format_rupees_decimal(amount_paise),
+        "payment_method": method_norm,
+        "status": "FAILED",
+        "idempotency_key": clean_key,
+        "created_at": now_iso,
+        "message": (
+            "Simulated payment gateway timeout. Hold remains intact; "
+            "retry payment with a new attempt or another payment method."
+        ),
+    }
