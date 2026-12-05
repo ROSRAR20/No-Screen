@@ -151,8 +151,9 @@ _SENSITIVE_TOKEN_RE = re.compile(
     r"bearer\s+[A-Za-z0-9._\-]+"
     r"|\b(?:re|gsk|sk|rk|pk|lk|whsec)_[A-Za-z0-9_\-]{6,}"
     r"|\bsk-[A-Za-z0-9_\-]{6,}"
+    r"|\bxkeysib-[A-Za-z0-9_\-]{6,}"
     r"|\bAIza[0-9A-Za-z\-_]{10,}"
-    r"|\b(?:RESEND_API_KEY|GROQ_API_KEY|LIVEKIT_API_SECRET|HIPB_EMAIL_TOKEN_SECRET|verification_code|code_hash|code_salt)\s*[:=]\s*\S+"
+    r"|\b(?:api-key|BREVO_API_KEY|RESEND_API_KEY|GROQ_API_KEY|LIVEKIT_API_SECRET|HIPB_EMAIL_TOKEN_SECRET|verification_code|code_hash|code_salt)\s*[:=]\s*\S+"
     r")"
 )
 _SENSITIVE_PATH_RE = re.compile(
@@ -985,7 +986,7 @@ async def send_confirmation_email(
     recipient_emails: Annotated[list[str] | None, Field(description="Optional list of confirmed recipient email addresses.")] = None,
     to_email: Annotated[str | list[str] | None, Field(description="Optional single or list of recipient email addresses (backward compatible).")] = None,
 ) -> dict[str, Any]:
-    """Step 2 of 2-step email confirmation: send the trip itinerary + Hamilton split receipt to 1+ recipients."""
+    """Step 2 of 2-step email confirmation: send the trip itinerary + Hamilton split receipt via Brevo HTTPS (with in-session fallback)."""
     try:
         if idempotency_key is not None and not str(idempotency_key).strip():
             raise ValueError("idempotency_key must be non-empty when provided")

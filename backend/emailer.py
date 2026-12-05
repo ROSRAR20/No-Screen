@@ -36,11 +36,20 @@ _TOKEN_SECRET = (
     else secrets.token_bytes(32)
 )
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
 SENDER_EMAIL = os.environ.get("HIPB_SENDER_EMAIL", "onboarding@resend.dev")
 _RESEND_API_URL = "https://api.resend.com/emails"
+_BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)(bearer\s+[A-Za-z0-9._\-]+|\b(?:re|gsk|sk|rk|pk|lk|whsec)_[A-Za-z0-9_\-]{6,}|\bsk-[A-Za-z0-9_\-]{6,}|\bAIza[0-9A-Za-z\-_]{10,})"
+    r"(?i)("
+    r"bearer\s+[A-Za-z0-9._\-]+"
+    r"|\b(?:re|gsk|sk|rk|pk|lk|whsec)_[A-Za-z0-9_\-]{6,}"
+    r"|\bsk-[A-Za-z0-9_\-]{6,}"
+    r"|\bxkeysib-[A-Za-z0-9_\-]{6,}"
+    r"|\bAIza[0-9A-Za-z\-_]{10,}"
+    r"|\b(?:api-key|BREVO_API_KEY|RESEND_API_KEY)\s*[:=]\s*\S+"
+    r")"
 )
 _FILE_PATH_RE = re.compile(
     r"(?:[A-Za-z]:\\(?:[^\\/:*?\"<>|\r\n\s]+\\)*[^\\/:*?\"<>|\r\n\s]*|/(?:Users|home|app|tmp|var|etc|opt|srv|root)/[^\s'\",;)]+)"
@@ -56,8 +65,12 @@ def _mask_email(email: str) -> str:
     return f"{masked_local}@{domain}"
 
 
-def _redact_error_text(text: str) -> str:
-    redacted = _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", str(text))
+def _redact_error_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    cleaned = str(text)
+    for sec in extra_secrets:
+        if sec and sec.strip():
+            cleaned = cleaned.replace(sec.strip(), "[REDACTED_SECRET]")
+    redacted = _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", cleaned)
     redacted = _FILE_PATH_RE.sub("[REDACTED_PATH]", redacted)
     return redacted
 
@@ -453,6 +466,162 @@ def _build_receipt_bodies(
     return subject, text_body, html_body
 
 
+def _dispatch_brevo_sync(
+    url: str,
+    body_bytes: bytes,
+    headers: dict[str, str],
+) -> tuple[int, bytes]:
+    """Execute blocking urllib POST to Brevo Transactional Email REST API (port 443)."""
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+    raw_resp = urllib.request.urlopen(req, timeout=10)
+    try:
+        if isinstance(getattr(raw_resp, "status", None), int):
+            status = int(raw_resp.status)
+            raw_body = raw_resp.read()
+        else:
+            with raw_resp as entered:
+                status = int(getattr(entered, "status", None) or entered.getcode())
+                raw_body = entered.read()
+        return status, raw_body
+    finally:
+        close_fn = getattr(raw_resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _brevo_fallback_payload(
+    to_list: list[str],
+    rendered_receipt: str,
+    ics_calendar: str | None,
+    safe_reason: str,
+) -> dict[str, Any]:
+    """Build RENDERED_IN_SESSION payload with all intended recipients when Brevo is unavailable."""
+    primary = to_list[0] if to_list else ""
+    return {
+        "delivery_status": "RENDERED_IN_SESSION",
+        "recipient": primary,
+        "recipients": list(to_list),
+        "intended_recipients": list(to_list),
+        "notice": (
+            f"Brevo email delivery unavailable ({safe_reason}); full receipt delivered in-session "
+            f"for intended recipients: {', '.join(to_list)}."
+        ),
+        "rendered_receipt": rendered_receipt,
+        "ics_calendar": ics_calendar or "",
+        "error": safe_reason,
+    }
+
+
+async def _send_via_brevo_https(
+    *,
+    trip_id: str,
+    to_emails: str | list[str],
+    subject: str,
+    text_body: str,
+    html_body: str,
+    ics_content: str | None = None,
+) -> dict[str, Any]:
+    """Send transactional confirmation email + .ics attachment via Brevo HTTPS REST API."""
+    to_list = [str(to_emails).strip()] if isinstance(to_emails, str) else [str(e).strip() for e in to_emails]
+    primary_recipient = to_list[0] if to_list else ""
+    api_key = (
+        os.environ["BREVO_API_KEY"].strip()
+        if "BREVO_API_KEY" in os.environ
+        else BREVO_API_KEY.strip()
+    )
+    if not api_key:
+        return _brevo_fallback_payload(
+            to_list,
+            text_body,
+            ics_content,
+            "BREVO_API_KEY not configured",
+        )
+
+    sender_email = (
+        os.environ.get("BREVO_SENDER_EMAIL", "").strip()
+        or os.environ.get("HIPB_SENDER_EMAIL", "").strip()
+        or SENDER_EMAIL.strip()
+        or "onboarding@resend.dev"
+    )
+    sender_name = (
+        os.environ.get("BREVO_SENDER_NAME", "").strip()
+        or "Hear It, Pick It, Book It"
+    )
+
+    payload: dict[str, Any] = {
+        "sender": {"name": sender_name, "email": sender_email},
+        "to": [{"email": addr} for addr in to_list],
+        "subject": subject,
+        "textContent": text_body,
+        "htmlContent": html_body,
+    }
+    if ics_content:
+        payload["attachment"] = [
+            {
+                "name": f"{trip_id}-itinerary.ics",
+                "content": base64.b64encode(ics_content.encode("utf-8")).decode("ascii"),
+            }
+        ]
+
+    headers = {
+        "api-key": api_key,
+        "content-type": "application/json",
+        "accept": "application/json",
+        "User-Agent": "hear-it-pick-it-book-it/1.0",
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+
+    try:
+        status_code, raw_body = await asyncio.to_thread(
+            _dispatch_brevo_sync,
+            _BREVO_API_URL,
+            body_bytes,
+            headers,
+        )
+    except urllib.error.HTTPError as err:
+        raw_err = str(err)
+        try:
+            err_body = err.read()
+            if err_body:
+                raw_err = f"{raw_err} - {err_body.decode('utf-8', errors='replace').strip()}"
+        except Exception:
+            pass
+        safe_err = _redact_error_text(raw_err, extra_secrets=(api_key,))
+        logger.warning("[EMAIL] Brevo API HTTP error (%s); delivering receipt in-session.", safe_err)
+        return _brevo_fallback_payload(to_list, text_body, ics_content, safe_err)
+    except urllib.error.URLError as err:
+        safe_err = _redact_error_text(str(getattr(err, "reason", None) or err), extra_secrets=(api_key,))
+        logger.warning("[EMAIL] Brevo API URL/network error (%s); delivering receipt in-session.", safe_err)
+        return _brevo_fallback_payload(to_list, text_body, ics_content, safe_err)
+    except (OSError, socket.error, asyncio.TimeoutError) as err:
+        safe_err = _redact_error_text(str(err), extra_secrets=(api_key,))
+        logger.warning("[EMAIL] Brevo API unreachable/timeout (%s); delivering receipt in-session.", safe_err)
+        return _brevo_fallback_payload(to_list, text_body, ics_content, safe_err)
+    except Exception as err:
+        safe_err = _redact_error_text(type(err).__name__, extra_secrets=(api_key,))
+        logger.warning("[EMAIL] Brevo API unexpected failure (%s); delivering receipt in-session.", safe_err)
+        return _brevo_fallback_payload(to_list, text_body, ics_content, safe_err)
+
+    if status_code in (200, 201, 202):
+        parsed = json.loads(raw_body.decode("utf-8") or "{}")
+        msg_id = parsed.get("messageId") or parsed.get("id")
+        return {
+            "delivery_status": "SENT",
+            "status": "SENT",
+            "message_id": msg_id,
+            "recipient": primary_recipient,
+            "recipients": to_list,
+            "intended_recipients": to_list,
+        }
+
+    safe_err = _redact_error_text(
+        f"HTTP {status_code}: {raw_body.decode('utf-8', errors='replace')}",
+        extra_secrets=(api_key,),
+    )
+    logger.warning("[EMAIL] Brevo API non-2xx error (%s); delivering receipt in-session.", safe_err)
+    return _brevo_fallback_payload(to_list, text_body, ics_content, safe_err)
+
+
 def _dispatch_resend_sync(
     url: str,
     body_bytes: bytes,
@@ -761,13 +930,18 @@ async def send_confirmation_email(
             )
         return replay_payload
 
+    brevo_key = (
+        os.environ["BREVO_API_KEY"].strip()
+        if "BREVO_API_KEY" in os.environ
+        else BREVO_API_KEY.strip()
+    )
     resend_key = (
         os.environ["RESEND_API_KEY"].strip()
         if "RESEND_API_KEY" in os.environ
         else RESEND_API_KEY.strip()
     )
     mock_email_env = os.getenv("HIPB_MOCK_EMAIL", "").strip() == "1"
-    use_dry_run = dry_run or (not mock_email_env and not resend_key)
+    use_dry_run = dry_run or (not mock_email_env and not brevo_key and not resend_key)
     api_error_str: str | None = None
 
     if use_dry_run:
@@ -785,6 +959,35 @@ async def send_confirmation_email(
             ics_content=ics_content,
         )
         use_dry_run = True
+    elif brevo_key:
+        dispatch = await _send_via_brevo_https(
+            trip_id=trip_id,
+            to_emails=recipients,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            ics_content=ics_content,
+        )
+        delivery_status = str(dispatch["delivery_status"])
+        if delivery_status == "RENDERED_IN_SESSION":
+            digest = (
+                hashlib.sha256(f"{trip_id}:{recipient_key}:{idempotency_key}".encode("utf-8"))
+                .hexdigest()[:8]
+                .upper()
+            )
+            provider_message_id = f"HIPB-SESSION-{digest}"
+            api_error_str = str(dispatch.get("error") or dispatch.get("notice") or "")
+        else:
+            provider_message_id = str(
+                dispatch.get("message_id") or f"<brevo-{uuid.uuid4().hex}@hipb.local>"
+            )
+        logger.info(
+            "Brevo HTTPS email dispatch trip_id=%s recipients=%s message_id=%s status=%s",
+            trip_id,
+            ",".join(_mask_email(r) for r in recipients),
+            provider_message_id,
+            delivery_status,
+        )
     else:
         dispatch = await _send_via_resend_https(
             to_email=recipients if len(recipients) > 1 else primary_email,
@@ -889,7 +1092,7 @@ async def send_confirmation_email(
 
     outbox_status = (
         "SENT"
-        if delivery_status == "DELIVERED"
+        if delivery_status in ("DELIVERED", "SENT")
         else ("RENDERED_IN_SESSION" if delivery_status in ("RENDERED_IN_SESSION", "MOCKED_SENT", "DRY_RUN") else "FAILED")
     )
     async with begin_immediate(db):
@@ -974,6 +1177,11 @@ async def dispatch_outbox_item(
             "ics_calendar": ics_payload,
         }
 
+    brevo_key = (
+        os.environ["BREVO_API_KEY"].strip()
+        if "BREVO_API_KEY" in os.environ
+        else BREVO_API_KEY.strip()
+    )
     resend_key = (
         os.environ["RESEND_API_KEY"].strip()
         if "RESEND_API_KEY" in os.environ
@@ -986,18 +1194,36 @@ async def dispatch_outbox_item(
         f"<pre>{html.escape(receipt_text)}</pre></body></html>"
     )
 
-    if mock_email_env or not resend_key:
+    if mock_email_env or (not brevo_key and not resend_key):
         _mocked_sent_fallback(
             trip_id=trip_id,
             recipient_email=validated_email,
             idempotency_key=outbox_id,
             text_body=receipt_text,
             ics_content=ics_payload,
-            reason="HIPB_MOCK_EMAIL=1" if mock_email_env else "RESEND_API_KEY_UNSET",
+            reason="HIPB_MOCK_EMAIL=1" if mock_email_env else "EMAIL_API_KEY_UNSET",
         )
         new_status = "RENDERED_IN_SESSION"
         delivery_status = "RENDERED_IN_SESSION"
         notice = "Receipt rendered in-session."
+    elif brevo_key:
+        dispatch = await _send_via_brevo_https(
+            trip_id=trip_id,
+            to_emails=[validated_email],
+            subject=subject,
+            text_body=receipt_text,
+            html_body=html_body,
+            ics_content=ics_payload,
+        )
+        delivery_status = str(dispatch["delivery_status"])
+        if delivery_status in ("SENT", "DELIVERED"):
+            new_status = "SENT"
+            delivery_status = "SENT"
+            notice = "Confirmation receipt delivered via Brevo."
+        else:
+            new_status = "RENDERED_IN_SESSION"
+            delivery_status = "RENDERED_IN_SESSION"
+            notice = str(dispatch.get("notice") or "Full receipt delivered in-session.")
     else:
         dispatch = await _send_via_resend_https(
             to_email=validated_email,

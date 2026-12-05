@@ -413,3 +413,233 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
         assert rows_b[0]["attempts"] == 2
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_brevo_api_multi_recipient_success(tmp_path):
+    """Mock Brevo POST and verify api-key header, 3 recipients, decoded .ics attachment, and SENT status."""
+    from types import SimpleNamespace
+    from backend.db import init_db
+    from backend.emailer import get_trip_receipt_outbox
+    from backend.ledger import create_trip, hold_item, simulate_payment
+    from backend.mcp_server import (
+        AppContext,
+        commit_hold as mcp_commit_hold,
+        prepare_confirmation_email as mcp_prepare_confirmation_email,
+        send_confirmation_email as mcp_send_confirmation_email,
+    )
+
+    db = await init_db(tmp_path / "brevo_ok.sqlite3")
+    try:
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+        trip_id = "trip-brevo-ok"
+        await create_trip(db, trip_id, "Coimbatore", 5_000_000, "init-brevo-ok")
+        await hold_item(
+            db,
+            trip_id=trip_id,
+            item_id="flt-brevo-1",
+            category="FLIGHT",
+            title="IndiGo 6E-745 (19:30)",
+            price_paise=490_000,
+            cancel_fee_bps=500,
+            start_iso="2026-12-14T19:30:00+05:30",
+            end_iso="2026-12-14T20:45:00+05:30",
+            ttl_seconds=300,
+            idempotency_key="hold-brevo-1",
+            expected_version=1,
+        )
+        await simulate_payment(db, trip_id, "flt-brevo-1", "UPI", "SUCCESS", "pay-brevo-1")
+        committed = await mcp_commit_hold(
+            ctx,
+            trip_id=trip_id,
+            item_id="flt-brevo-1",
+            idempotency_key="commit-brevo-1",
+            expected_version=2,
+            recipient_email="alden@gmail.com",
+        )
+        pnr = committed["item"]["pnr"]
+
+        recipients = ["alden@gmail.com", "dikshit@gmail.com", "vachan@gmail.com"]
+        prep = await mcp_prepare_confirmation_email(
+            ctx, trip_id=trip_id, recipient_emails=recipients
+        )
+
+        mock_resp = MagicMock()
+        mock_resp.status = 201
+        mock_resp.read.return_value = b'{"messageId": "<brevo-msg-2026@smtp-relay.mailin.fr>"}'
+
+        brevo_secret = "xkeysib-test-secret-key-999"
+        with patch.dict(
+            os.environ,
+            {
+                "BREVO_API_KEY": brevo_secret,
+                "BREVO_SENDER_EMAIL": "bookings@hearitpickitbookit.app",
+                "BREVO_SENDER_NAME": "Hear It, Pick It, Book It",
+                "HIPB_MOCK_EMAIL": "0",
+            },
+        ):
+            with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
+                res = await mcp_send_confirmation_email(
+                    ctx,
+                    trip_id=trip_id,
+                    confirmation_token=prep["confirmation_token"],
+                    idempotency_key="rcpt-brevo-multi-1",
+                )
+
+        assert res["delivery_status"] == "SENT"
+        assert res["recipients"] == recipients
+        assert res["provider_message_id"] == "<brevo-msg-2026@smtp-relay.mailin.fr>"
+        assert brevo_secret not in str(res)
+
+        mock_urlopen.assert_called_once()
+        req = mock_urlopen.call_args.args[0]
+        assert req.full_url == "https://api.brevo.com/v3/smtp/email"
+        assert req.get_method() == "POST"
+        assert req.get_header("Api-key") == brevo_secret
+        assert req.get_header("Content-type") == "application/json"
+        assert req.get_header("Accept") == "application/json"
+
+        sent_body = json.loads(req.data.decode("utf-8"))
+        assert sent_body["sender"] == {
+            "name": "Hear It, Pick It, Book It",
+            "email": "bookings@hearitpickitbookit.app",
+        }
+        assert sent_body["to"] == [
+            {"email": "alden@gmail.com"},
+            {"email": "dikshit@gmail.com"},
+            {"email": "vachan@gmail.com"},
+        ]
+        assert pnr in sent_body["textContent"]
+        assert sent_body["attachment"][0]["name"] == f"{trip_id}-itinerary.ics"
+        decoded_ics = base64.b64decode(sent_body["attachment"][0]["content"]).decode("utf-8")
+        assert "BEGIN:VCALENDAR" in decoded_ics
+        assert pnr in decoded_ics
+
+        outbox_rows = await get_trip_receipt_outbox(db, trip_id)
+        assert outbox_rows[0]["status"] == "SENT"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_brevo_api_error_falls_back_to_in_session_and_redacts_key(tmp_path, caplog):
+    """HTTP 401/500 or timeout from Brevo returns RENDERED_IN_SESSION with receipt/.ics and redacts BREVO_API_KEY."""
+    from types import SimpleNamespace
+    from backend.db import init_db
+    from backend.emailer import dispatch_outbox_item, get_trip_receipt_outbox
+    from backend.ledger import create_trip, hold_item, simulate_payment
+    from backend.mcp_server import (
+        AppContext,
+        commit_hold as mcp_commit_hold,
+        send_confirmation_email as mcp_send_confirmation_email,
+    )
+
+    db = await init_db(tmp_path / "brevo_err.sqlite3")
+    try:
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+        trip_id = "trip-brevo-err"
+        await create_trip(db, trip_id, "Goa", 4_000_000, "init-brevo-err")
+        await hold_item(
+            db,
+            trip_id=trip_id,
+            item_id="htl-brevo-err",
+            category="HOTEL",
+            title="Saffron Courtyard Goa",
+            price_paise=750_000,
+            cancel_fee_bps=0,
+            start_iso="2026-12-10T14:00:00+05:30",
+            end_iso="2026-12-12T11:00:00+05:30",
+            ttl_seconds=300,
+            idempotency_key="hold-brevo-err",
+            expected_version=1,
+        )
+        await simulate_payment(db, trip_id, "htl-brevo-err", "CARD", "SUCCESS", "pay-brevo-err")
+        committed = await mcp_commit_hold(
+            ctx,
+            trip_id=trip_id,
+            item_id="htl-brevo-err",
+            idempotency_key="commit-brevo-err",
+            expected_version=2,
+            recipient_email="alden@gmail.com",
+        )
+        pnr = committed["item"]["pnr"]
+        outbox_id = committed["receipt_outbox"]["outbox_id"]
+
+        brevo_secret = "custom-brevo-super-secret-42"
+        err_401 = urllib.error.HTTPError(
+            url="https://api.brevo.com/v3/smtp/email",
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(
+                f'{{"message":"unauthorized api-key {brevo_secret} from C:\\\\Users\\\\admin\\\\key.txt"}}'.encode("utf-8")
+            ),
+        )
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hipb.emailer"):
+            with patch.dict(
+                os.environ,
+                {
+                    "BREVO_API_KEY": brevo_secret,
+                    "BREVO_SENDER_EMAIL": "bookings@hearitpickitbookit.app",
+                    "HIPB_MOCK_EMAIL": "0",
+                },
+            ):
+                with patch("urllib.request.urlopen", side_effect=err_401):
+                    res_401 = await mcp_send_confirmation_email(
+                        ctx,
+                        trip_id=trip_id,
+                        recipient_emails=["alden@gmail.com", "dikshit@gmail.com"],
+                        idempotency_key="rcpt-brevo-401",
+                    )
+
+        assert res_401["delivery_status"] == "RENDERED_IN_SESSION"
+        assert res_401["rendered_receipt"]
+        assert pnr in res_401["rendered_receipt"]
+        assert "BEGIN:VCALENDAR" in res_401["ics_calendar"]
+        assert res_401["intended_recipients"] == ["alden@gmail.com", "dikshit@gmail.com"]
+        assert brevo_secret not in str(res_401)
+        assert brevo_secret not in caplog.text
+        assert "C:\\Users\\admin" not in str(res_401)
+
+        outbox_rows = await get_trip_receipt_outbox(db, trip_id)
+        assert outbox_rows[0]["status"] == "RENDERED_IN_SESSION"
+
+        # Verify timeout also falls back cleanly via outbox dispatch without leaking secret
+        await hold_item(
+            db,
+            trip_id=trip_id,
+            item_id="act-brevo-to",
+            category="ACTIVITY",
+            title="Goa Heritage Walk",
+            price_paise=120_000,
+            cancel_fee_bps=0,
+            start_iso="2026-12-11T09:00:00+05:30",
+            end_iso="2026-12-11T11:00:00+05:30",
+            ttl_seconds=300,
+            idempotency_key="hold-brevo-to",
+            expected_version=3,
+        )
+        await simulate_payment(db, trip_id, "act-brevo-to", "UPI", "SUCCESS", "pay-brevo-to")
+        committed_to = await mcp_commit_hold(
+            ctx,
+            trip_id=trip_id,
+            item_id="act-brevo-to",
+            idempotency_key="commit-brevo-to",
+            expected_version=4,
+            recipient_email="vachan@gmail.com",
+        )
+        outbox_to_id = committed_to["receipt_outbox"]["outbox_id"]
+
+        with patch.dict(os.environ, {"BREVO_API_KEY": brevo_secret, "HIPB_MOCK_EMAIL": "0"}):
+            with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+                res_to = await dispatch_outbox_item(db, trip_id, outbox_to_id)
+
+        assert res_to["delivery_status"] == "RENDERED_IN_SESSION"
+        assert res_to["status"] == "RENDERED_IN_SESSION"
+        assert committed_to["item"]["pnr"] in res_to["rendered_receipt"]
+        assert "BEGIN:VCALENDAR" in res_to["ics_calendar"]
+        assert brevo_secret not in str(res_to)
+    finally:
+        await db.close()
