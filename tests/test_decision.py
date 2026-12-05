@@ -126,7 +126,7 @@ async def test_persistent_hard_filter_rejection_notes(db):
         start_iso="2026-12-10T00:00:00+05:30",
         end_iso="2026-12-10T23:59:00+05:30",
     )
-    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR", departure_date="2026-12-10")}
     for opt in flight_res.options:
         assert flights_by_id[opt.option_id]["departure_hour"] >= 8.0
     assert "no flights before 8 AM" in flight_res.honored_rejection_notes
@@ -289,7 +289,7 @@ async def test_route_alias_and_category_normalization_and_fallback(db):
         start_iso="2026-12-10T00:00:00+05:30",
         end_iso="2026-12-10T23:59:00+05:30",
     )
-    assert res_fallback.screened_count == 10
+    assert res_fallback.screened_count == 11
     assert len(res_fallback.options) == 3
 
 
@@ -418,7 +418,7 @@ async def test_blr_goa_flights_after_8am_and_specific_goa_locality(db):
         end_iso="2026-12-10T23:59:00+05:30",
         travelers_count=2,
     )
-    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR", departure_date="2026-12-10")}
     assert len(flt_res.options) == 3
     for opt in flt_res.options:
         assert flights_by_id[opt.option_id]["departure_hour"] >= 8.0
@@ -512,7 +512,7 @@ async def test_search_auto_uses_recorded_trip_traveler_count(db):
         ],
     )
 
-    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR", departure_date="2026-12-10")}
     # Omit travelers_count (defaults to 1)
     res = await search_top_three_options(
         db,

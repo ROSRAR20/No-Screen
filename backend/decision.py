@@ -363,7 +363,13 @@ async def search_top_three_options(
         else available_paise
     )
 
-    raw_options = get_catalog_options(cat, destination, origin=origin)
+    dep_date_clean = start_iso.split("T", 1)[0] if start_iso else None
+    raw_options = get_catalog_options(
+        cat,
+        destination,
+        origin=origin,
+        departure_date=dep_date_clean,
+    )
     screened_count = len(raw_options)
     dropped_summary: list[str] = []
 

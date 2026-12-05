@@ -103,7 +103,7 @@ async def test_judge_full_e2e_simulation(db):
         start_iso="2026-12-10T00:00:00+05:30",
         end_iso="2026-12-10T23:59:00+05:30",
     )
-    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR")}
+    flights_by_id = {f["option_id"]: f for f in get_flights("Goa", origin="BLR", departure_date="2026-12-10")}
     assert len(search_res["options"]) == 3
     for opt in search_res["options"]:
         raw = flights_by_id[opt["option_id"]]

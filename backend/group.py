@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+import hashlib
 import json
 from typing import Any
 
@@ -67,23 +68,81 @@ async def add_travelers(
 ) -> list[dict[str, Any]]:
     """Insert or update travelers for a trip and return all persisted travelers."""
     await _fetch_trip(db, trip_id)
+    if not isinstance(travelers, list) or not travelers:
+        raise LedgerError("travelers must be a non-empty list of traveler dicts")
 
     async with begin_immediate(db):
-        for t in travelers:
-            tid = str(t["traveler_id"]).strip()
-            if not tid:
-                raise LedgerError("traveler_id must be a non-empty string")
-            name = str(t["name"])
-            email = str(t["email"])
-            weight = int(t.get("split_weight", 1))
+        async with db.execute(
+            "SELECT traveler_id, name FROM travelers WHERE trip_id = ?",
+            (trip_id,),
+        ) as cur:
+            existing_rows = await cur.fetchall()
+        existing_by_name = {
+            str(r["name"]).strip().lower(): str(r["traveler_id"])
+            for r in existing_rows
+            if r["name"]
+        }
+
+        for idx, t in enumerate(travelers, start=1):
+            if not isinstance(t, dict):
+                raise LedgerError("Each traveler entry must be a dictionary")
+            name = str(t.get("name") or "").strip()
+            if not name:
+                raise LedgerError("Each traveler must include a non-empty 'name'")
+
+            raw_tid = t.get("traveler_id") if t.get("traveler_id") is not None else t.get("id")
+            if raw_tid is not None and str(raw_tid).strip():
+                tid = str(raw_tid).strip()
+            elif name.lower() in existing_by_name:
+                tid = existing_by_name[name.lower()]
+            else:
+                digest = hashlib.sha256(f"{trip_id}:{idx}:{name.lower()}".encode("utf-8")).hexdigest()[:10]
+                tid = f"trav-{digest}"
+                existing_by_name[name.lower()] = tid
+
+            email = str(t.get("email") or "").strip()
+            weight_raw = t.get("split_weight")
+            try:
+                weight = 1 if weight_raw is None or weight_raw == "" else int(weight_raw)
+            except (TypeError, ValueError) as exc:
+                raise LedgerError(f"split_weight must be a positive integer for traveler {name}") from exc
             if weight <= 0:
                 raise LedgerError(f"split_weight must be positive for traveler {tid}")
-            max_cap = t.get("max_personal_budget_paise")
-            max_cap_val = int(max_cap) if max_cap is not None else None
+
+            max_cap = None
+            for cap_key in (
+                "max_personal_budget_paise",
+                "cap_paise",
+                "personal_budget_paise",
+                "budget_cap_paise",
+                "max_budget_paise",
+            ):
+                if t.get(cap_key) is not None and t.get(cap_key) != "":
+                    max_cap = t.get(cap_key)
+                    break
+            if max_cap is not None:
+                try:
+                    max_cap_val: int | None = int(max_cap)
+                except (TypeError, ValueError) as exc:
+                    raise LedgerError(
+                        f"max_personal_budget_paise must be an integer in paise for traveler {name}"
+                    ) from exc
+                if max_cap_val < 0:
+                    raise LedgerError(
+                        f"max_personal_budget_paise must be non-negative for traveler {name}"
+                    )
+            else:
+                max_cap_val = None
+
             prefs = t.get("preferences")
             if prefs is None:
-                raw_prefs = t.get("preferences_json", "{}")
-                prefs_json = raw_prefs if isinstance(raw_prefs, str) else json.dumps(raw_prefs)
+                raw_prefs = t.get("preferences_json")
+                if raw_prefs is None or raw_prefs == "":
+                    prefs_json = "{}"
+                elif isinstance(raw_prefs, str):
+                    prefs_json = raw_prefs
+                else:
+                    prefs_json = json.dumps(raw_prefs)
             else:
                 prefs_json = prefs if isinstance(prefs, str) else json.dumps(prefs)
 
@@ -106,7 +165,10 @@ async def add_travelers(
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(traveler_id) DO UPDATE SET
                     name = excluded.name,
-                    email = excluded.email,
+                    email = CASE
+                        WHEN excluded.email = '' THEN travelers.email
+                        ELSE excluded.email
+                    END,
                     split_weight = excluded.split_weight,
                     max_personal_budget_paise = COALESCE(
                         excluded.max_personal_budget_paise,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -32,11 +33,13 @@ from backend.decision import (
     search_top_three_options as _search_top_three_options,
 )
 from backend.emailer import (
+    _normalize_recipient_emails,
     drain_outbox_background_tasks as _drain_outbox_background_tasks,
     prepare_confirmation_email as _prepare_confirmation_email,
     schedule_outbox_dispatch as _schedule_outbox_dispatch,
     send_confirmation_email as _send_confirmation_email,
     verify_confirmation_token as _verify_confirmation_token,
+    verify_confirmation_token_recipients as _verify_confirmation_token_recipients,
 )
 from backend.group import (
     _fetch_travelers,
@@ -334,6 +337,11 @@ async def search_top_three_options(
                         f"{flight_item['destination_airport_code']}:"
                         f"{dep_date_str}:{flight_item['flight_number']}"
                     )
+                    opt["item_id"] = opt["option_id"]
+        elif cat_norm == "HOTEL":
+            for opt in payload.get("options", []):
+                opt["pricing_basis"] = "total_for_all_travelers"
+                opt["nights"] = nights
         elif cat_norm == "ACTIVITY":
             acts_by_id = {a["option_id"]: a for a in get_activities(destination)}
             for opt in payload.get("options", []):
@@ -939,12 +947,13 @@ async def compute_group_split(
 async def prepare_confirmation_email(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
-    recipient_email: Annotated[str, Field(description="Recipient email address provided by the user (placeholder domains like example.com are rejected).")],
+    recipient_email: Annotated[str | list[str] | None, Field(description="Recipient email address (or list/comma-separated addresses) provided by the user (placeholder domains like example.com are rejected).")] = None,
     verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+    recipient_emails: Annotated[list[str] | None, Field(description="Optional list of recipient email addresses for multi-recipient confirmation receipts.")] = None,
 ) -> dict[str, Any]:
-    """Step 1 of 2-step email confirmation: validate recipient_email and return a confirmation_token.
+    """Step 1 of 2-step email confirmation: validate 1+ recipient email addresses and return a confirmation_token.
 
-    Spell out the returned recipient_email to the user and wait for an explicit Yes before calling send_confirmation_email with the returned confirmation_token.
+    Spell out the returned recipient email(s) to the user and wait for an explicit Yes before calling send_confirmation_email with the returned confirmation_token.
     """
     try:
         db = _get_db(ctx)
@@ -953,6 +962,7 @@ async def prepare_confirmation_email(
             db,
             trip_id=trip_id,
             recipient_email=recipient_email,
+            recipient_emails=recipient_emails,
         )
     except Exception as exc:
         _raise_tool_error(exc)
@@ -969,22 +979,39 @@ async def prepare_confirmation_email(
 async def send_confirmation_email(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
-    confirmation_token: Annotated[str, Field(description="Signed confirmation_token returned by prepare_confirmation_email after the user confirmed the spelled-out email address.")],
-    idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to prevent duplicate sends; defaults to confirmation_token.")] = None,
+    confirmation_token: Annotated[str | None, Field(description="Signed confirmation_token returned by prepare_confirmation_email after the user confirmed the email address(es).")] = None,
+    idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to prevent duplicate sends; defaults to confirmation_token or deterministic recipient key.")] = None,
     verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+    recipient_emails: Annotated[list[str] | None, Field(description="Optional list of confirmed recipient email addresses.")] = None,
+    to_email: Annotated[str | list[str] | None, Field(description="Optional single or list of recipient email addresses (backward compatible).")] = None,
 ) -> dict[str, Any]:
-    """Step 2 of 2-step email confirmation: verify confirmation_token and send the live receipt via Gmail SMTP (port 587 STARTTLS)."""
+    """Step 2 of 2-step email confirmation: send the trip itinerary + Hamilton split receipt to 1+ recipients."""
     try:
         if idempotency_key is not None and not str(idempotency_key).strip():
             raise ValueError("idempotency_key must be non-empty when provided")
         db = _get_db(ctx)
         await _verify_trip_code(db, trip_id, verification_code)
-        recipient_email = _verify_confirmation_token(trip_id, confirmation_token)
-        eff_key = idempotency_key or confirmation_token
+        if confirmation_token is not None:
+            resolved_recipients = _verify_confirmation_token_recipients(trip_id, confirmation_token)
+            if recipient_emails is not None or to_email is not None:
+                extra = _normalize_recipient_emails(recipient_emails=recipient_emails, to_email=to_email)
+                resolved_recipients = _normalize_recipient_emails(
+                    recipient_emails=resolved_recipients + extra
+                )
+        elif recipient_emails is not None or to_email is not None:
+            resolved_recipients = _normalize_recipient_emails(
+                recipient_emails=recipient_emails, to_email=to_email
+            )
+        else:
+            raise LedgerError("Invalid confirmation_token. Call prepare_confirmation_email first.")
+
+        eff_key = idempotency_key or confirmation_token or (
+            "rcpt-" + hashlib.sha256(f"{trip_id}:{','.join(resolved_recipients)}".encode("utf-8")).hexdigest()[:12]
+        )
         return await _send_confirmation_email(
             db,
             trip_id=trip_id,
-            recipient_email=recipient_email,
+            recipient_emails=resolved_recipients,
             idempotency_key=eff_key,
             dry_run=False,
         )

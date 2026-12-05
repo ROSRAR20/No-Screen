@@ -89,6 +89,39 @@ def _validate_recipient_email(email: str) -> str:
     return cleaned
 
 
+def _normalize_recipient_emails(
+    recipient_email: str | list[str] | None = None,
+    recipient_emails: list[str] | str | None = None,
+    to_email: str | list[str] | None = None,
+) -> list[str]:
+    """Normalize single or multiple recipient emails into a deduplicated, validated list."""
+    raw_items: list[str] = []
+    for source in (recipient_email, recipient_emails, to_email):
+        if source is None:
+            continue
+        if isinstance(source, str):
+            parts = [p.strip() for p in source.split(",") if p.strip()]
+            raw_items.extend(parts if parts else [source])
+        elif isinstance(source, (list, tuple, set)):
+            for entry in source:
+                raw_items.append(str(entry))
+        else:
+            raw_items.append(str(source))
+
+    if not raw_items:
+        raise LedgerError("At least one valid recipient email address is required.")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for candidate in raw_items:
+        validated = _validate_recipient_email(candidate)
+        key = validated.lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(validated)
+    return deduped
+
+
 def _sign_email_payload(payload_b64: str) -> str:
     return hmac.new(_TOKEN_SECRET, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
 
@@ -96,36 +129,41 @@ def _sign_email_payload(payload_b64: str) -> str:
 async def prepare_confirmation_email(
     db: aiosqlite.Connection,
     trip_id: str,
-    recipient_email: str,
+    recipient_email: str | list[str] | None = None,
+    recipient_emails: list[str] | None = None,
+    to_email: str | list[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate recipient_email and return a signed confirmation_token for 2-step email consent."""
-    validated_email = _validate_recipient_email(recipient_email)
+    """Validate one or more recipient emails and return a signed confirmation_token."""
+    validated_emails = _normalize_recipient_emails(recipient_email, recipient_emails, to_email)
     await _fetch_trip(db, trip_id)
 
     payload = {
         "trip_id": trip_id,
-        "recipient_email": validated_email,
+        "recipient_email": validated_emails[0],
+        "recipient_emails": validated_emails,
         "nonce": uuid.uuid4().hex[:12],
     }
     payload_raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     payload_b64 = base64.urlsafe_b64encode(payload_raw).decode("ascii")
     sig = _sign_email_payload(payload_b64)
     token = f"{payload_b64}.{sig}"
+    spelled = ", ".join(validated_emails)
 
     return {
         "status": "CONFIRMATION_REQUIRED",
         "trip_id": trip_id,
-        "recipient_email": validated_email,
+        "recipient_email": validated_emails[0],
+        "recipient_emails": validated_emails,
         "confirmation_token": token,
         "instruction": (
-            f"Spell out '{validated_email}' to the user and wait for an explicit 'Yes' "
+            f"Spell out '{spelled}' to the user and wait for an explicit 'Yes' "
             "before calling send_confirmation_email with this confirmation_token."
         ),
     }
 
 
-def verify_confirmation_token(trip_id: str, confirmation_token: str) -> str:
-    """Verify a confirmation_token issued by prepare_confirmation_email and return recipient_email."""
+def verify_confirmation_token_recipients(trip_id: str, confirmation_token: str) -> list[str]:
+    """Verify confirmation_token issued by prepare_confirmation_email and return all validated recipients."""
     if "." not in confirmation_token:
         raise LedgerError("Invalid confirmation_token. Call prepare_confirmation_email first.")
     payload_b64, sig = confirmation_token.rsplit(".", 1)
@@ -142,7 +180,15 @@ def verify_confirmation_token(trip_id: str, confirmation_token: str) -> str:
         raise LedgerError(
             f"confirmation_token does not belong to trip {trip_id!r}."
         )
-    return _validate_recipient_email(str(payload.get("recipient_email", "")))
+    raw_list = payload.get("recipient_emails")
+    if isinstance(raw_list, list) and raw_list:
+        return _normalize_recipient_emails(recipient_emails=raw_list)
+    return [_validate_recipient_email(str(payload.get("recipient_email", "")))]
+
+
+def verify_confirmation_token(trip_id: str, confirmation_token: str) -> str:
+    """Verify a confirmation_token issued by prepare_confirmation_email and return primary recipient_email."""
+    return verify_confirmation_token_recipients(trip_id, confirmation_token)[0]
 
 
 def _format_rupees(paise: int) -> str:
@@ -366,10 +412,17 @@ def _build_receipt_bodies(
     split_html_items = []
     for t in group_split.get("travelers", []):
         owed_str = _format_rupees(int(t["owed_paise"]))
-        text_lines.append(f"- {t['name']} ({t['email']}): {owed_str}")
-        split_html_items.append(
-            f"<li>{html.escape(t['name'])} ({html.escape(t['email'])}): {html.escape(owed_str)}</li>"
-        )
+        t_email = str(t.get("email") or "").strip()
+        if t_email:
+            text_lines.append(f"- {t['name']} ({t_email}): {owed_str}")
+            split_html_items.append(
+                f"<li>{html.escape(t['name'])} ({html.escape(t_email)}): {html.escape(owed_str)}</li>"
+            )
+        else:
+            text_lines.append(f"- {t['name']}: {owed_str}")
+            split_html_items.append(
+                f"<li>{html.escape(t['name'])}: {html.escape(owed_str)}</li>"
+            )
     if not group_split.get("travelers"):
         text_lines.append("- Single traveler (no group split configured).")
         split_html_items.append("<li>Single traveler (no group split configured).</li>")
@@ -424,11 +477,25 @@ def _dispatch_resend_sync(
 
 
 def _in_session_fallback_payload(
-    to_email: str,
+    to_email: str | list[str],
     rendered_receipt: str,
     ics_calendar: str | None,
 ) -> dict[str, Any]:
     """Build structured RENDERED_IN_SESSION fallback payload when network/sandbox blocks send."""
+    if isinstance(to_email, list):
+        primary = to_email[0] if to_email else ""
+        return {
+            "delivery_status": "RENDERED_IN_SESSION",
+            "recipient": primary,
+            "recipients": list(to_email),
+            "intended_recipients": list(to_email),
+            "notice": (
+                "Outbound SMTP port blocked by host; full receipt delivered in-session "
+                f"for intended recipients: {', '.join(to_email)}."
+            ),
+            "rendered_receipt": rendered_receipt,
+            "ics_calendar": ics_calendar or "",
+        }
     return {
         "delivery_status": "RENDERED_IN_SESSION",
         "recipient": to_email,
@@ -439,13 +506,16 @@ def _in_session_fallback_payload(
 
 
 async def _send_via_resend_https(
-    to_email: str,
+    to_email: str | list[str],
     subject: str,
     html_body: str,
     ics_content: str | None = None,
     rendered_text: str | None = None,
 ) -> dict[str, Any]:
     """Send confirmation email + optional base64 .ics attachment via Resend HTTPS API (port 443)."""
+    is_multi = isinstance(to_email, list)
+    to_list = [str(e).strip() for e in to_email] if is_multi else [str(to_email).strip()]
+    primary_recipient = to_list[0] if to_list else ""
     fallback_receipt = rendered_text if rendered_text is not None else html_body
     api_key = (
         os.environ["RESEND_API_KEY"].strip()
@@ -454,11 +524,15 @@ async def _send_via_resend_https(
     )
     if not api_key:
         logger.warning("[EMAIL] RESEND_API_KEY not configured. Falling back to MOCKED_SENT.")
-        return {
+        mock_res: dict[str, Any] = {
             "delivery_status": "MOCKED_SENT",
             "message_id": f"HIPB-MOCK-{uuid.uuid4().hex[:8]}",
-            "recipient": to_email,
+            "recipient": primary_recipient,
         }
+        if is_multi:
+            mock_res["recipients"] = to_list
+            mock_res["intended_recipients"] = to_list
+        return mock_res
 
     sender = (
         os.environ["HIPB_SENDER_EMAIL"].strip()
@@ -469,7 +543,7 @@ async def _send_via_resend_https(
 
     payload: dict[str, Any] = {
         "from": from_header,
-        "to": [to_email],
+        "to": to_list,
         "subject": subject,
         "html": html_body,
     }
@@ -513,11 +587,15 @@ async def _send_via_resend_https(
             return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
         safe_err_detail = _redact_error_text(err_detail)
         logger.warning("[EMAIL] Resend API error: %s", safe_err_detail)
-        return {
+        fail_res: dict[str, Any] = {
             "delivery_status": "FAILED",
             "error": safe_err_detail,
-            "recipient": to_email,
+            "recipient": primary_recipient,
         }
+        if is_multi:
+            fail_res["recipients"] = to_list
+            fail_res["intended_recipients"] = to_list
+        return fail_res
     except urllib.error.URLError as err:
         if isinstance(getattr(err, "reason", None), (OSError, socket.error)):
             logger.warning(
@@ -527,11 +605,15 @@ async def _send_via_resend_https(
             return _in_session_fallback_payload(to_email, fallback_receipt, ics_content)
         safe_err_detail = _redact_error_text(str(err))
         logger.warning("[EMAIL] Resend API error: %s", safe_err_detail)
-        return {
+        fail_res = {
             "delivery_status": "FAILED",
             "error": safe_err_detail,
-            "recipient": to_email,
+            "recipient": primary_recipient,
         }
+        if is_multi:
+            fail_res["recipients"] = to_list
+            fail_res["intended_recipients"] = to_list
+        return fail_res
     except (OSError, socket.error, asyncio.TimeoutError) as err:
         logger.warning(
             "[EMAIL] Network/socket unreachable (%s); delivering rendered confirmation in-session.",
@@ -541,11 +623,15 @@ async def _send_via_resend_https(
 
     if status_code in (200, 201):
         parsed = json.loads(raw_body.decode("utf-8") or "{}")
-        return {
+        ok_res: dict[str, Any] = {
             "delivery_status": "DELIVERED",
             "message_id": parsed.get("id"),
-            "recipient": to_email,
+            "recipient": primary_recipient,
         }
+        if is_multi:
+            ok_res["recipients"] = to_list
+            ok_res["intended_recipients"] = to_list
+        return ok_res
 
     body_text = raw_body.decode("utf-8", errors="replace")
     if status_code == 403:
@@ -556,11 +642,15 @@ async def _send_via_resend_https(
 
     safe_err_detail = _redact_error_text(f"HTTP {status_code}: {body_text}")
     logger.warning("[EMAIL] Resend API error: %s", safe_err_detail)
-    return {
+    fail_res2: dict[str, Any] = {
         "delivery_status": "FAILED",
         "error": safe_err_detail,
-        "recipient": to_email,
+        "recipient": primary_recipient,
     }
+    if is_multi:
+        fail_res2["recipients"] = to_list
+        fail_res2["intended_recipients"] = to_list
+    return fail_res2
 
 
 def _mocked_sent_fallback(
@@ -592,12 +682,18 @@ def _mocked_sent_fallback(
 async def send_confirmation_email(
     db: aiosqlite.Connection,
     trip_id: str,
-    recipient_email: str,
-    idempotency_key: str,
+    recipient_email: str | list[str] | None = None,
+    idempotency_key: str = "",
     dry_run: bool = False,
+    recipient_emails: list[str] | None = None,
+    to_email: str | list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build and send (or dry-run) a verified itinerary + Hamilton split receipt."""
-    recipient_email = _validate_recipient_email(recipient_email)
+    """Build and send (or dry-run) a verified itinerary + Hamilton split receipt to 1+ recipients."""
+    recipients = _normalize_recipient_emails(recipient_email, recipient_emails, to_email)
+    recipient_key = ", ".join(recipients)
+    primary_email = recipients[0]
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise LedgerError("idempotency_key must be a non-empty string")
     state = await get_itinerary_and_ledger(db, trip_id)
     group_split = (await compute_group_split(db, trip_id)).model_dump()
 
@@ -624,7 +720,7 @@ async def send_confirmation_email(
         existing = await cur.fetchone()
 
     if existing is not None:
-        if existing["trip_id"] != trip_id or existing["recipient_email"] != recipient_email:
+        if existing["trip_id"] != trip_id or existing["recipient_email"] != recipient_key:
             raise IdempotencyConflictError(
                 "Idempotency key reused for a different trip or recipient email"
             )
@@ -643,7 +739,10 @@ async def send_confirmation_email(
             replay_status = "DELIVERED"
         replay_payload = {
             **existing_dict,
-            "recipient": recipient_email,
+            "recipient": primary_email,
+            "recipients": recipients,
+            "recipient_emails": recipients,
+            "intended_recipients": recipients,
             "subject": subject,
             "text_body": text_body,
             "html_body": html_body,
@@ -673,14 +772,14 @@ async def send_confirmation_email(
 
     if use_dry_run:
         digest = hashlib.sha256(
-            f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8")
+            f"{trip_id}:{recipient_key}:{idempotency_key}".encode("utf-8")
         ).hexdigest()[:12]
         provider_message_id = f"<mock-{digest}@hipb.local>"
         delivery_status = "DRY_RUN"
     elif mock_email_env:
         provider_message_id, delivery_status = _mocked_sent_fallback(
             trip_id=trip_id,
-            recipient_email=recipient_email,
+            recipient_email=recipient_key,
             idempotency_key=idempotency_key,
             text_body=text_body,
             ics_content=ics_content,
@@ -688,7 +787,7 @@ async def send_confirmation_email(
         use_dry_run = True
     else:
         dispatch = await _send_via_resend_https(
-            to_email=recipient_email,
+            to_email=recipients if len(recipients) > 1 else primary_email,
             subject=subject,
             html_body=html_body,
             ics_content=ics_content,
@@ -700,7 +799,11 @@ async def send_confirmation_email(
             return {
                 "receipt_id": receipt_id,
                 "trip_id": trip_id,
-                "recipient_email": recipient_email,
+                "recipient_email": recipient_key,
+                "recipient": primary_email,
+                "recipients": recipients,
+                "recipient_emails": recipients,
+                "intended_recipients": recipients,
                 "provider_message_id": None,
                 "sent_at": None,
                 "subject": subject,
@@ -716,7 +819,7 @@ async def send_confirmation_email(
             }
         if delivery_status == "RENDERED_IN_SESSION":
             digest = (
-                hashlib.sha256(f"{trip_id}:{recipient_email}:{idempotency_key}".encode("utf-8"))
+                hashlib.sha256(f"{trip_id}:{recipient_key}:{idempotency_key}".encode("utf-8"))
                 .hexdigest()[:8]
                 .upper()
             )
@@ -729,9 +832,9 @@ async def send_confirmation_email(
                 dispatch.get("message_id") or f"<{uuid.uuid4().hex}@hipb.local>"
             )
         logger.info(
-            "Resend HTTPS email dispatch trip_id=%s recipient=%s message_id=%s status=%s",
+            "Resend HTTPS email dispatch trip_id=%s recipients=%s message_id=%s status=%s",
             trip_id,
-            _mask_email(recipient_email),
+            ",".join(_mask_email(r) for r in recipients),
             provider_message_id,
             delivery_status,
         )
@@ -742,7 +845,7 @@ async def send_confirmation_email(
             "INSERT INTO email_receipts "
             "(receipt_id, trip_id, recipient_email, provider_message_id, sent_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (receipt_id, trip_id, recipient_email, provider_message_id, sent_at),
+            (receipt_id, trip_id, recipient_key, provider_message_id, sent_at),
         )
 
     async with db.execute(
@@ -754,7 +857,10 @@ async def send_confirmation_email(
 
     result_payload: dict[str, Any] = {
         **persisted,
-        "recipient": recipient_email,
+        "recipient": primary_email,
+        "recipients": recipients,
+        "recipient_emails": recipients,
+        "intended_recipients": recipients,
         "subject": subject,
         "text_body": text_body,
         "html_body": html_body,
@@ -774,6 +880,11 @@ async def send_confirmation_email(
         result_payload["ics_calendar"] = ics_content
         result_payload["notice"] = (
             "Outbound SMTP port blocked by host; full receipt delivered in-session."
+            if len(recipients) == 1
+            else (
+                "Outbound SMTP port blocked by host; full receipt delivered in-session "
+                f"for intended recipients: {', '.join(recipients)}."
+            )
         )
 
     outbox_status = (
@@ -782,11 +893,12 @@ async def send_confirmation_email(
         else ("RENDERED_IN_SESSION" if delivery_status in ("RENDERED_IN_SESSION", "MOCKED_SENT", "DRY_RUN") else "FAILED")
     )
     async with begin_immediate(db):
-        await db.execute(
-            "UPDATE receipt_outbox SET status = ?, attempts = attempts + 1, updated_at = ? "
-            "WHERE trip_id = ? AND recipient_email = ? AND status IN ('PENDING', 'FAILED')",
-            (outbox_status, sent_at, trip_id, recipient_email),
-        )
+        for rec_addr in recipients:
+            await db.execute(
+                "UPDATE receipt_outbox SET status = ?, attempts = attempts + 1, updated_at = ? "
+                "WHERE trip_id = ? AND recipient_email = ? AND status IN ('PENDING', 'FAILED')",
+                (outbox_status, sent_at, trip_id, rec_addr),
+            )
     return result_payload
 
 

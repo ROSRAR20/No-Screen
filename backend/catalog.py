@@ -28,6 +28,9 @@ _ROUTE_ALIASES: dict[str, str] = {
     "cochin": "COK",
     "hyd": "HYD",
     "hyderabad": "HYD",
+    "cjb": "CJB",
+    "coimbatore": "CJB",
+    "coi": "CJB",
     "coorg": "COORG",
     "kodagu": "COORG",
     "madikeri": "COORG",
@@ -103,6 +106,9 @@ _AIRPORT_ALIASES: dict[str, str] = {
     "cochin": "COK",
     "jai": "JAI",
     "jaipur": "JAI",
+    "cjb": "CJB",
+    "coimbatore": "CJB",
+    "coi": "CJB",
     "myq": "MYQ",
     "coorg": "MYQ",
     "kodagu": "MYQ",
@@ -166,6 +172,7 @@ _AIRPORT_INFO: dict[str, tuple[str, str, str, str]] = {
     "HYD": ("HYD", "HYD (Rajiv Gandhi Intl)", "Rajiv Gandhi Intl (HYD)", "Rajiv Gandhi International Airport"),
     "COK": ("COK", "COK (Cochin Intl)", "Cochin Intl (COK)", "Cochin International Airport"),
     "JAI": ("JAI", "JAI (Jaipur Intl)", "Jaipur Intl (JAI)", "Jaipur International Airport"),
+    "CJB": ("CJB", "CJB (Coimbatore Intl)", "Coimbatore (CJB)", "Coimbatore International Airport"),
     "COORG": ("MYQ", "MYQ (Mysuru - Coorg Gateway)", "Mysuru (MYQ, Coorg Gateway)", "Mysuru Airport - Coorg Gateway"),
 }
 
@@ -264,6 +271,7 @@ def _build_flights_for_route(
         ("Air India", "AI-518", 12.25, base_mins + 115, 1, int(base_paise * 0.94), 1000, False, ["Midday 1-stop", "Free meal"]),
         ("IndiGo", "6E-735", 14 + 40 / 60, base_mins - 5, 0, int(base_paise * 1.12), 1000, False, ["Fastest non-stop", "Afternoon"]),
         ("Air India", "AI-840", 17 + 20 / 60, base_mins, 0, int(base_paise * 1.20), 500, True, ["Evening non-stop", "Baggage 25kg"]),
+        ("IndiGo", "6E-745", 19.5, base_mins, 0, int(base_paise * 1.18), 500, True, ["Evening 7:30 PM", "Non-stop"]),
         ("IndiGo", "6E-990", 20.25, base_mins, 0, int(base_paise * 1.30), 250, True, ["Night non-stop", "Stretch seat"]),
         ("Air India", "AI-901", 9.75, base_mins - 5, 0, int(base_paise * 1.45), 0, True, ["Zero cancel fee", "Flexible"]),
     ]
@@ -450,6 +458,16 @@ _DEST_LOCALITIES: dict[str, list[tuple[str, str]]] = {
         ("Secunderabad", "North Hyderabad"),
         ("Madhapur", "West Hyderabad"),
         ("Charminar", "Old City"),
+    ],
+    "CJB": [
+        ("RS Puram", "West Coimbatore"),
+        ("Race Course", "Central"),
+        ("Gandhipuram", "Central"),
+        ("Peelamedu", "East Coimbatore"),
+        ("Saibaba Colony", "North Coimbatore"),
+        ("Avinashi Road", "East Coimbatore"),
+        ("Singanallur", "South Coimbatore"),
+        ("Ukkadam", "South Coimbatore"),
     ],
 }
 
@@ -693,6 +711,7 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
                 "rating": rating,
                 "distance_to_center_km": dist,
                 "price_per_night_paise": _whole_rupee_paise(price),
+                "pricing_basis": "total_for_all_travelers",
                 "cancel_fee_bps": fee_bps,
                 "amenities": amenities,
                 "title": title,
@@ -880,12 +899,13 @@ def get_flights(
     departure_date: str = "2026-12-13",
 ) -> list[dict[str, Any]]:
     """Return raw flight options strictly matched on origin and destination IATA airport codes."""
+    eff_dep_date = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
     dest_primary, dest_iata_set = _resolve_iata_targets(destination)
     orig_primary, orig_iata_set = (
         _resolve_iata_targets(origin) if origin else (None, None)
     )
     matches = [
-        _apply_departure_date(item, departure_date)
+        _apply_departure_date(item, eff_dep_date)
         for item in CATALOG["FLIGHT"]
         if _matches_flight_route(item, dest_iata_set, orig_iata_set)
     ]
@@ -901,7 +921,7 @@ def get_flights(
     forced_dest_iata = None if dest_primary == "GOA" else (
         next(iter(dest_iata_set)) if len(dest_iata_set) == 1 else dest_primary
     )
-    dep_date_clean = departure_date.split("T", 1)[0]
+    dep_date_clean = eff_dep_date
     base_paise = _seed_int(f"flight:{eff_orig}:{dest_primary}:{dep_date_clean}", 360_000, 540_000)
     base_mins = _seed_int(f"dur:{eff_orig}:{dest_primary}:{dep_date_clean}", 65, 135)
     generated = _build_flights_for_route(
@@ -1143,11 +1163,13 @@ def get_catalog_options(
     category: str,
     destination: str,
     origin: str | None = None,
+    departure_date: str | None = None,
 ) -> list[dict[str, Any]]:
     """Query raw catalog items by category and route/destination."""
     cat = normalize_category(category)
     if cat == "FLIGHT":
-        return get_flights(destination, origin=origin)
+        dep_date = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
+        return get_flights(destination, origin=origin, departure_date=dep_date)
     if cat == "TRAIN":
         return get_trains(destination, origin=origin)
     if cat == "BUS":
