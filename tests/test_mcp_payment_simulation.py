@@ -12,18 +12,24 @@ from backend.db import init_db
 from backend.mcp_server import (
     AppContext,
     add_travelers,
+    check_payment_status,
     commit_hold,
+    create_http_app,
     create_trip,
     get_itinerary_and_ledger,
     hold_option,
+    initiate_payment,
+    mcp,
     simulate_payment,
 )
 
 
 @pytest_asyncio.fixture
-async def mcp_ctx(tmp_path: Path):
+async def mcp_ctx(tmp_path: Path, monkeypatch):
     """Provide an isolated SQLite WAL database wrapped in an MCP Context."""
-    conn = await init_db(tmp_path / "payment_gateway.sqlite3")
+    db_file = tmp_path / "payment_gateway.sqlite3"
+    monkeypatch.setenv("HIPB_DB_PATH", str(db_file))
+    conn = await init_db(db_file)
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=conn)))
     try:
         yield ctx, conn
@@ -92,7 +98,7 @@ async def test_successful_payment_enables_commit_hold(mcp_ctx):
 
 @pytest.mark.asyncio
 async def test_commit_hold_fails_without_prior_payment(mcp_ctx):
-    """Verify calling commit_hold directly after hold_option without payment returns PAYMENT_REQUIRED."""
+    """Verify calling commit_hold directly after hold_option without payment returns PAYMENT_NOT_AUTHORIZED."""
     ctx, _ = mcp_ctx
     await create_trip(ctx, "trip-no-pay", "Goa", 4_000_000, "init-no-pay")
 
@@ -118,11 +124,9 @@ async def test_commit_hold_fails_without_prior_payment(mcp_ctx):
         idempotency_key="commit-no-pay",
         expected_version=2,
     )
-    assert res == {
-        "success": False,
-        "error": "PAYMENT_REQUIRED",
-        "message": "Cannot commit booking without an authorized payment. Call simulate_payment first.",
-    }
+    assert res["success"] is False
+    assert res["error"] == "PAYMENT_NOT_AUTHORIZED"
+    assert "authorized payment" in res["message"]
 
     state = await get_itinerary_and_ledger(ctx, "trip-no-pay")
     assert state["items"][0]["status"] == "HELD"
@@ -188,7 +192,7 @@ async def test_declined_payment_leaves_hold_uncommitted(mcp_ctx):
     assert timed_out["status"] == "FAILED"
     assert timed_out["error"] == "PAYMENT_TIMEOUT"
 
-    # commit_hold still returns PAYMENT_REQUIRED because neither attempt succeeded
+    # commit_hold still returns PAYMENT_NOT_AUTHORIZED because neither attempt succeeded
     blocked = await commit_hold(
         ctx,
         trip_id="trip-declined",
@@ -197,7 +201,7 @@ async def test_declined_payment_leaves_hold_uncommitted(mcp_ctx):
         expected_version=2,
     )
     assert blocked["success"] is False
-    assert blocked["error"] == "PAYMENT_REQUIRED"
+    assert blocked["error"] == "PAYMENT_NOT_AUTHORIZED"
 
     state = await get_itinerary_and_ledger(ctx, "trip-declined")
     assert state["items"][0]["status"] == "HELD"
@@ -331,3 +335,189 @@ async def test_cross_trip_payment_rejected(mcp_ctx):
     )
     assert cap_res["success"] is False
     assert cap_res["error"] == "PERSONAL_CAP_EXCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_oob_payment_full_flow_decline_then_approve(mcp_ctx, monkeypatch):
+    """Verify initiate_payment -> OOB checkout (0000 decline, 1234 success) -> check_payment_status -> commit_hold."""
+    from starlette.testclient import TestClient
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://hipb-test.example.com/")
+    ctx, db = mcp_ctx
+
+    await create_trip(ctx, "trip-oob-1", "Goa", 5_000_000, "init-oob-1")
+    hold = await hold_option(
+        ctx,
+        trip_id="trip-oob-1",
+        item_id="hold-oob-hotel",
+        category="HOTEL",
+        title="Aloha Retreat Goa",
+        price_paise=1_200_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-oob-key",
+        expected_version=1,
+    )
+
+    intent = await initiate_payment(
+        ctx,
+        trip_id="trip-oob-1",
+        hold_id=hold["hold_id"],
+        idempotency_key="oob-intent-1",
+    )
+    assert intent["success"] is True
+    assert intent["status"] == "AWAITING_PAYMENT"
+    assert isinstance(intent["amount_paise"], int)
+    assert intent["amount_paise"] == 1_200_000
+    assert intent["amount_rupees"] == "₹12,000"
+    pid = intent["payment_intent_id"]
+    assert intent["payment_url"] == f"https://hipb-test.example.com/pay/{pid}"
+    assert "api.qrserver.com/v1/create-qr-code" in intent["qr_code_url"]
+    assert "check_payment_status" in intent["assistant_instruction"]
+
+    # Idempotency replay returns same intent with no duplicate rows
+    replay = await initiate_payment(
+        ctx,
+        trip_id="trip-oob-1",
+        hold_id=hold["hold_id"],
+        idempotency_key="oob-intent-1",
+    )
+    assert replay["idempotent_replay"] is True
+    assert replay["payment_intent_id"] == pid
+
+    # commit_hold is blocked before user pays out-of-band
+    blocked_before = await commit_hold(
+        ctx,
+        trip_id="trip-oob-1",
+        item_id=hold["hold_id"],
+        idempotency_key="commit-oob-before",
+        expected_version=2,
+    )
+    assert blocked_before["success"] is False
+    assert blocked_before["error"] == "PAYMENT_NOT_AUTHORIZED"
+
+    status_wait = await check_payment_status(ctx, "trip-oob-1", pid)
+    assert status_wait["success"] is True
+    assert status_wait["status"] == "AWAITING_PAYMENT"
+    assert status_wait["amount_paise"] == 1_200_000
+
+    client = TestClient(create_http_app())
+
+    # 1) GET checkout page renders merchant, amount, PIN input, and demo hint
+    get_resp = client.get(f"/pay/{pid}")
+    assert get_resp.status_code == 200
+    assert "Hear It, Pick It, Book It" in get_resp.text
+    assert "₹12,000" in get_resp.text
+    assert 'type="password"' in get_resp.text
+    assert f'/pay/{pid}/submit' in get_resp.text
+    assert "Demo PIN: 1234 = Success, 0000 = Decline" in get_resp.text
+
+    # 2) POST decline PIN 0000 -> DECLINED, commit_hold still rejected
+    decline_resp = client.post(
+        f"/pay/{pid}/submit",
+        data={"payment_method": "CARD", "pin": "0000"},
+    )
+    assert decline_resp.status_code == 200
+    assert "Payment Declined — please try again" in decline_resp.text
+    assert "0000" not in decline_resp.text
+
+    status_declined = await check_payment_status(ctx, "trip-oob-1", pid)
+    assert status_declined["status"] == "DECLINED"
+    assert status_declined["payment_method"] == "CARD"
+
+    blocked_declined = await commit_hold(
+        ctx,
+        trip_id="trip-oob-1",
+        item_id=hold["hold_id"],
+        idempotency_key="commit-oob-declined",
+        expected_version=2,
+    )
+    assert blocked_declined["success"] is False
+    assert blocked_declined["error"] == "PAYMENT_NOT_AUTHORIZED"
+
+    # 3) POST success PIN 1234 -> SUCCEEDED, PIN never persisted or returned, commit_hold succeeds
+    ok_resp = client.post(
+        f"/pay/{pid}/submit",
+        data={"payment_method": "UPI", "pin": "1234"},
+    )
+    assert ok_resp.status_code == 200
+    assert "Payment Confirmed — return to your assistant to finalize booking" in ok_resp.text
+    assert "1234" not in ok_resp.text
+
+    status_ok = await check_payment_status(ctx, "trip-oob-1", pid)
+    assert status_ok["success"] is True
+    assert status_ok["status"] == "SUCCEEDED"
+    assert status_ok["payment_method"] == "UPI"
+    assert status_ok["amount_paise"] == 1_200_000
+    assert "1234" not in str(status_ok)
+
+    async with db.execute(
+        "SELECT * FROM payments WHERE payment_id = ?",
+        (pid,),
+    ) as cur:
+        row = dict(await cur.fetchone())
+    assert row["status"] == "SUCCEEDED"
+    assert row["payment_method"] == "UPI"
+    assert "pin" not in row
+    assert "1234" not in str(row)
+
+    committed = await commit_hold(
+        ctx,
+        trip_id="trip-oob-1",
+        item_id=hold["hold_id"],
+        idempotency_key="commit-oob-ok",
+        expected_version=2,
+    )
+    assert committed["item"]["status"] == "CONFIRMED"
+    assert committed["item"]["pnr"].startswith("HIPB-HOT-")
+
+
+@pytest.mark.asyncio
+async def test_oob_payment_isolation_404_and_no_pin_in_mcp_schema(mcp_ctx):
+    """Verify cross-trip isolation, 404 HTML for unknown intents, and zero PIN inputs in MCP tool schemas."""
+    from starlette.testclient import TestClient
+
+    ctx, _ = mcp_ctx
+    tools = await mcp.list_tools()
+    for tool in tools:
+        props = (tool.input_schema or {}).get("properties") or {}
+        for param_name in props:
+            assert "pin" not in param_name.lower(), f"MCP tool {tool.name} must not accept PIN param {param_name}"
+
+    await create_trip(ctx, "trip-oob-a", "Goa", 4_000_000, "init-oob-a")
+    await create_trip(ctx, "trip-oob-b", "Jaipur", 4_000_000, "init-oob-b")
+    hold_a = await hold_option(
+        ctx,
+        trip_id="trip-oob-a",
+        item_id="hold-oob-a",
+        category="HOTEL",
+        title="Trip A Secret Stay",
+        price_paise=750_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-oob-a-key",
+        expected_version=1,
+    )
+    intent_a = await initiate_payment(ctx, trip_id="trip-oob-a", hold_id=hold_a["hold_id"])
+    pid_a = intent_a["payment_intent_id"]
+
+    # Trip B cannot initiate payment for Trip A hold or inspect Trip A payment_intent_id
+    cross_init = await initiate_payment(ctx, trip_id="trip-oob-b", hold_id=hold_a["hold_id"])
+    assert cross_init["success"] is False
+    assert cross_init["error"] == "HOLD_NOT_FOUND"
+    assert "trip-oob-a" not in cross_init["message"]
+
+    cross_check = await check_payment_status(ctx, trip_id="trip-oob-b", payment_intent_id=pid_a)
+    assert cross_check["success"] is False
+    assert cross_check["error"] == "PAYMENT_NOT_FOUND"
+
+    # Unknown payment_intent_id returns 404 HTML
+    client = TestClient(create_http_app())
+    missing_get = client.get("/pay/PAY-DOESNOTEXIST")
+    assert missing_get.status_code == 404
+    missing_post = client.post("/pay/PAY-DOESNOTEXIST/submit", data={"pin": "1234"})
+    assert missing_post.status_code == 404

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import logging
 import os
 import re
@@ -10,6 +11,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, AsyncIterator
+from urllib.parse import quote
 
 import aiosqlite
 from dotenv import load_dotenv
@@ -61,12 +63,16 @@ from backend.ledger import (
     VerificationError,
     _fetch_trip,
     cancel_item as _cancel_item,
+    check_payment_status as _check_payment_status,
     commit_hold as _commit_hold,
     create_trip as _create_trip,
+    get_oob_payment_page_data as _get_oob_payment_page_data,
     hold_item as _hold_item,
+    initiate_payment as _initiate_payment,
     reject_government_id_fields as _reject_government_id_fields,
     set_category_budgets as _set_category_budgets,
     simulate_payment as _simulate_payment,
+    submit_oob_payment as _submit_oob_payment,
     verify_trip_code as _verify_trip_code,
 )
 from mcp.server.transport_security import TransportSecuritySettings
@@ -104,7 +110,8 @@ mcp = MCPServer(
         "- Mandatory Rule: Before searching for outbound transport (FLIGHT, TRAIN, BUS), you MUST explicitly "
         "ask the user whether they want to depart on the trip start date (morning/afternoon/evening) or the evening before.\n"
         "- Follow the required sequence: create_trip -> add_travelers -> "
-        "search_top_three_options -> hold_option -> simulate_payment -> commit_hold.\n"
+        "search_top_three_options -> hold_option -> initiate_payment -> check_payment_status -> commit_hold.\n"
+        "- NEVER ask the user for their UPI PIN or card PIN in chat/voice; present the payment_url / QR code from initiate_payment so they can pay out-of-band.\n"
         "- All monetary amounts are exact integer paise (1 INR = 100 paise).\n"
         "- Always surface cancellation_policy_text to the user before or upon confirming any booking.\n"
         "- For round trips, search and book the return leg (destination -> origin on end_date) "
@@ -558,6 +565,79 @@ async def hold_option(
             res["arrival_airport_name"] = flight_item["arrival_airport_name"]
             res["display_name"] = flight_item["display_name"]
             res["route_tag"] = flight_item["route_tag"]
+        return _sanitize_rupee_fields(res)
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def initiate_payment(
+    ctx: Context,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    hold_id: Annotated[str, Field(description="Active HELD item_id / hold_id returned by hold_option.")],
+    idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to avoid duplicate payment intents on retries.")] = None,
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+) -> dict[str, Any]:
+    """Initiate an Out-of-Band (OOB) payment checkout URL and QR code for an active hold without ever collecting the user's PIN."""
+    try:
+        res = await _initiate_payment(
+            _get_db(ctx),
+            trip_id=trip_id,
+            hold_id=hold_id,
+            idempotency_key=idempotency_key,
+            verification_code=verification_code,
+        )
+        if res.get("success"):
+            base_url = (
+                os.getenv("PUBLIC_BASE_URL", "http://localhost:8765").strip().rstrip("/")
+                or "http://localhost:8765"
+            )
+            intent_id = str(res["payment_intent_id"])
+            payment_url = f"{base_url}/pay/{intent_id}"
+            qr_code_url = (
+                "https://api.qrserver.com/v1/create-qr-code/?size=220x220&data="
+                + quote(payment_url, safe="")
+            )
+            res["payment_url"] = payment_url
+            res["qr_code_url"] = qr_code_url
+            res["assistant_instruction"] = (
+                "Present the payment_url / QR code to the user. Wait for them to complete "
+                "payment on the webpage, then call check_payment_status before commit_hold."
+            )
+        return _sanitize_rupee_fields(res)
+    except Exception as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def check_payment_status(
+    ctx: Context,
+    trip_id: Annotated[str, Field(description="Existing trip_id.")],
+    payment_intent_id: Annotated[str, Field(description="Payment intent ID returned by initiate_payment.")],
+    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
+) -> dict[str, Any]:
+    """Check the current Out-of-Band payment status (AWAITING_PAYMENT, SUCCEEDED, DECLINED) strictly scoped to (trip_id, payment_intent_id)."""
+    try:
+        res = await _check_payment_status(
+            _get_db(ctx),
+            trip_id=trip_id,
+            payment_intent_id=payment_intent_id,
+            verification_code=verification_code,
+        )
         return _sanitize_rupee_fields(res)
     except Exception as exc:
         _raise_tool_error(exc)
@@ -1036,6 +1116,280 @@ async def reset_demo_data(
         return await _reset_demo_data(_get_db(ctx))
     except Exception as exc:
         _raise_tool_error(exc)
+
+
+async def _open_http_db() -> aiosqlite.Connection:
+    """Open configured SQLite WAL DB for Out-of-Band HTTP payment routes."""
+    db_path = os.getenv("HIPB_DB_PATH", "hipb.db")
+    return await init_db(db_path)
+
+
+def _format_oob_inr(amount_paise: int) -> str:
+    """Format exact integer paise cleanly as INR string for checkout HTML."""
+    p = int(amount_paise)
+    if p % 100 == 0:
+        return _format_whole_rupees_str(p)
+    return f"₹{p // 100:,}.{abs(p) % 100:02d}"
+
+
+def _render_oob_html(title: str, body_html: str) -> str:
+    safe_title = html.escape(title)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{safe_title}</title>
+  <style>
+    :root {{ color-scheme: light; }}
+    body {{
+      margin: 0;
+      padding: 24px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f4f6fb;
+      color: #141b2d;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: calc(100vh - 48px);
+    }}
+    .card {{
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+      border: 1px solid #e5e9f2;
+    }}
+    .merchant {{
+      font-size: 13px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #3b5bfd;
+      margin-bottom: 6px;
+    }}
+    h1 {{
+      font-size: 20px;
+      margin: 0 0 8px 0;
+    }}
+    .amount {{
+      font-size: 32px;
+      font-weight: 800;
+      margin: 12px 0;
+      color: #0f172a;
+    }}
+    .meta {{
+      font-size: 14px;
+      color: #475569;
+      margin-bottom: 18px;
+      line-height: 1.45;
+    }}
+    label {{
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin: 14px 0 6px;
+      color: #334155;
+    }}
+    select, input[type="password"] {{
+      width: 100%;
+      box-sizing: border-box;
+      padding: 12px 14px;
+      font-size: 16px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      background: #ffffff;
+    }}
+    button {{
+      width: 100%;
+      margin-top: 18px;
+      padding: 13px 16px;
+      font-size: 16px;
+      font-weight: 700;
+      color: #ffffff;
+      background: #2563eb;
+      border: none;
+      border-radius: 10px;
+      cursor: pointer;
+    }}
+    button:hover {{ background: #1d4ed8; }}
+    .hint {{
+      margin-top: 14px;
+      font-size: 12px;
+      color: #64748b;
+      text-align: center;
+    }}
+    .badge {{
+      display: inline-block;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }}
+    .badge-ok {{ background: #dcfce7; color: #166534; }}
+    .badge-fail {{ background: #fee2e2; color: #991b1b; }}
+    .retry {{
+      display: inline-block;
+      margin-top: 16px;
+      color: #2563eb;
+      font-weight: 600;
+      text-decoration: none;
+    }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="merchant">Hear It, Pick It, Book It</div>
+    {body_html}
+  </main>
+</body>
+</html>"""
+
+
+@mcp.custom_route("/pay/{payment_intent_id}", methods=["GET"])
+async def oob_payment_page(request):
+    """Serve the Out-of-Band simulated payment checkout page (never exposes PINs or trip PII)."""
+    from starlette.responses import HTMLResponse
+
+    payment_intent_id = str(request.path_params.get("payment_intent_id", "")).strip()
+    conn: aiosqlite.Connection | None = None
+    try:
+        conn = await _open_http_db()
+        page_data = await _get_oob_payment_page_data(conn, payment_intent_id)
+    except Exception:
+        return HTMLResponse(
+            _render_oob_html(
+                "Payment Error",
+                "<h1>Unable to load payment</h1><p class='meta'>Please return to your assistant and retry.</p>",
+            ),
+            status_code=500,
+        )
+    finally:
+        if conn is not None:
+            await conn.close()
+
+    if page_data is None:
+        return HTMLResponse(
+            _render_oob_html(
+                "Payment Not Found",
+                "<h1>Payment intent not found</h1><p class='meta'>Check the payment link and try again.</p>",
+            ),
+            status_code=404,
+        )
+
+    safe_id = html.escape(page_data["payment_intent_id"])
+    safe_title = html.escape(str(page_data["item_title"]))
+    safe_dest = html.escape(str(page_data["destination"]))
+    amount_str = html.escape(_format_oob_inr(int(page_data["amount_paise"])))
+
+    if page_data["status"] == "SUCCEEDED":
+        return HTMLResponse(
+            _render_oob_html(
+                "Payment Confirmed",
+                f"""
+                <span class="badge badge-ok">SUCCEEDED</span>
+                <h1>Payment Confirmed — return to your assistant to finalize booking</h1>
+                <div class="amount">{amount_str}</div>
+                <p class="meta">{safe_title} ({safe_dest})<br/>Reference: {safe_id}</p>
+                """,
+            ),
+            status_code=200,
+        )
+
+    body = f"""
+    <h1>Complete Your Payment</h1>
+    <div class="amount">{amount_str}</div>
+    <p class="meta">{safe_title} ({safe_dest})<br/>Intent ID: {safe_id}</p>
+    <form action="/pay/{safe_id}/submit" method="post">
+      <label for="payment_method">Payment Method</label>
+      <select name="payment_method" id="payment_method">
+        <option value="UPI">UPI</option>
+        <option value="CARD">Card</option>
+      </select>
+      <label for="pin">4-Digit UPI / Card PIN</label>
+      <input type="password" id="pin" name="pin" inputmode="numeric" maxlength="4" minlength="4" pattern="[0-9]{{4}}" autocomplete="off" required placeholder="••••" />
+      <button type="submit">Pay Now</button>
+    </form>
+    <p class="hint">Demo PIN: 1234 = Success, 0000 = Decline</p>
+    """
+    return HTMLResponse(_render_oob_html("Complete Payment", body), status_code=200)
+
+
+@mcp.custom_route("/pay/{payment_intent_id}/submit", methods=["POST"])
+async def oob_payment_submit(request):
+    """Handle Out-of-Band PIN submission inside BEGIN IMMEDIATE without storing or logging PIN."""
+    from starlette.responses import HTMLResponse
+
+    payment_intent_id = str(request.path_params.get("payment_intent_id", "")).strip()
+    try:
+        form = await request.form()
+        pin = str(form.get("pin", ""))
+        payment_method = str(form.get("payment_method", "UPI"))
+    except Exception:
+        return HTMLResponse(
+            _render_oob_html(
+                "Invalid Request",
+                "<h1>Payment Declined — please try again</h1><p class='meta'>Malformed checkout submission.</p>",
+            ),
+            status_code=400,
+        )
+
+    conn: aiosqlite.Connection | None = None
+    try:
+        conn = await _open_http_db()
+        result = await _submit_oob_payment(
+            conn,
+            payment_intent_id=payment_intent_id,
+            pin=pin,
+            payment_method=payment_method,
+        )
+    except Exception:
+        return HTMLResponse(
+            _render_oob_html(
+                "Payment Error",
+                "<h1>Unable to process payment</h1><p class='meta'>Please return to your checkout page and retry.</p>",
+            ),
+            status_code=500,
+        )
+    finally:
+        if conn is not None:
+            await conn.close()
+
+    if not result.get("found"):
+        return HTMLResponse(
+            _render_oob_html(
+                "Payment Not Found",
+                "<h1>Payment intent not found</h1><p class='meta'>Check the payment link and try again.</p>",
+            ),
+            status_code=404,
+        )
+
+    safe_id = html.escape(str(result["payment_intent_id"]))
+    safe_method = html.escape(str(result.get("payment_method", "UPI")))
+    amount_str = html.escape(_format_oob_inr(int(result["amount_paise"])))
+
+    if result.get("status") == "SUCCEEDED":
+        body = f"""
+        <span class="badge badge-ok">SUCCEEDED</span>
+        <h1>Payment Confirmed — return to your assistant to finalize booking</h1>
+        <div class="amount">{amount_str}</div>
+        <p class="meta">Method: {safe_method}<br/>Reference: {safe_id}</p>
+        """
+        return HTMLResponse(_render_oob_html("Payment Confirmed", body), status_code=200)
+
+    reason = result.get("reason")
+    reason_html = f"<br/>{html.escape(str(reason))}" if reason else ""
+    body = f"""
+    <span class="badge badge-fail">DECLINED</span>
+    <h1>Payment Declined — please try again</h1>
+    <div class="amount">{amount_str}</div>
+    <p class="meta">Method: {safe_method}<br/>Reference: {safe_id}{reason_html}</p>
+    <a class="retry" href="/pay/{safe_id}">Try Again</a>
+    """
+    return HTMLResponse(_render_oob_html("Payment Declined", body), status_code=200)
 
 
 def create_http_app():

@@ -264,6 +264,8 @@ async def test_mcp_server_tools_annotations_and_e2e_flow(db):
         "search_top_three_options",
         "record_rejection_note",
         "hold_option",
+        "initiate_payment",
+        "check_payment_status",
         "simulate_payment",
         "commit_hold",
         "preview_itinerary_change",

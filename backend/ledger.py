@@ -878,10 +878,11 @@ async def commit_hold(
                     if pay_row is None or int(pay_row["amount_paise"]) != int(item["price_paise"]):
                         payment_required_result = {
                             "success": False,
-                            "error": "PAYMENT_REQUIRED",
+                            "error": "PAYMENT_NOT_AUTHORIZED",
                             "message": (
                                 "Cannot commit booking without an authorized payment. "
-                                "Call simulate_payment first."
+                                "Call initiate_payment, complete payment on the checkout page, "
+                                "and verify with check_payment_status before commit_hold."
                             ),
                         }
                     else:
@@ -1096,6 +1097,109 @@ def hamilton_split(total_paise: int, weights: dict[str, int]) -> dict[str, int]:
     return result
 
 
+async def _validate_hold_for_payment(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    hold_id: str,
+) -> tuple[dict[str, Any] | None, int | None, Any]:
+    """Validate active HELD item, TTL, trip budget, and personal caps inside BEGIN IMMEDIATE."""
+    if not isinstance(hold_id, str) or not hold_id.strip():
+        return (
+            {
+                "success": False,
+                "error": "HOLD_NOT_FOUND",
+                "message": "hold_id must be a non-empty string.",
+            },
+            None,
+            None,
+        )
+
+    async with db.execute(
+        "SELECT item_id, trip_id, category, title, status, price_paise, hold_expires_at "
+        "FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
+        (hold_id, trip_id),
+    ) as cur:
+        item_row = await cur.fetchone()
+
+    if item_row is None:
+        return (
+            {
+                "success": False,
+                "error": "HOLD_NOT_FOUND",
+                "message": f"Hold {hold_id} not found for trip {trip_id}.",
+            },
+            None,
+            None,
+        )
+    if item_row["status"] != "HELD":
+        return (
+            {
+                "success": False,
+                "error": "HOLD_NOT_ACTIVE",
+                "message": f"Hold {hold_id} has status {item_row['status']} and cannot be paid.",
+            },
+            None,
+            None,
+        )
+
+    expires_at = item_row["hold_expires_at"]
+    if expires_at is None or _utc_now() >= datetime.fromisoformat(expires_at):
+        return (
+            {
+                "success": False,
+                "error": "HOLD_EXPIRED",
+                "message": f"Hold {hold_id} has expired. Place a new hold first.",
+            },
+            None,
+            None,
+        )
+
+    amount_paise = int(item_row["price_paise"])
+    summary = await get_ledger_summary(db, trip_id)
+    if summary["available_paise"] < 0 or amount_paise > int(summary["budget_paise"]):
+        return (
+            {
+                "success": False,
+                "error": "BUDGET_EXCEEDED",
+                "message": "Held item price violates trip budget limits.",
+            },
+            None,
+            None,
+        )
+
+    async with db.execute(
+        "SELECT t.traveler_id, t.max_personal_budget_paise "
+        "FROM item_participants ip "
+        "JOIN travelers t ON t.traveler_id = ip.traveler_id "
+        "WHERE ip.item_id = ? AND t.trip_id = ?",
+        (hold_id, trip_id),
+    ) as cur:
+        participant_rows = await cur.fetchall()
+    if not participant_rows:
+        async with db.execute(
+            "SELECT traveler_id, max_personal_budget_paise FROM travelers WHERE trip_id = ?",
+            (trip_id,),
+        ) as cur:
+            participant_rows = await cur.fetchall()
+
+    if participant_rows and all(
+        r["max_personal_budget_paise"] is not None for r in participant_rows
+    ):
+        combined_caps = sum(int(r["max_personal_budget_paise"]) for r in participant_rows)
+        if amount_paise > combined_caps:
+            return (
+                {
+                    "success": False,
+                    "error": "PERSONAL_CAP_EXCEEDED",
+                    "message": "Held item price exceeds participating travelers' personal budget caps.",
+                },
+                None,
+                None,
+            )
+
+    return None, amount_paise, item_row
+
+
 async def simulate_payment(
     db: aiosqlite.Connection,
     trip_id: str,
@@ -1172,39 +1276,9 @@ async def simulate_payment(
                     cached_payload["message"] = "Payment authorized. Call commit_hold to finalize booking."
                 return cached_payload
 
-        if not isinstance(hold_id, str) or not hold_id.strip():
-            return {
-                "success": False,
-                "error": "HOLD_NOT_FOUND",
-                "message": "hold_id must be a non-empty string.",
-            }
-
-        async with db.execute(
-            "SELECT item_id, trip_id, category, title, status, price_paise, hold_expires_at "
-            "FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
-            (hold_id, trip_id),
-        ) as cur:
-            item_row = await cur.fetchone()
-
-        if item_row is None:
-            return {
-                "success": False,
-                "error": "HOLD_NOT_FOUND",
-                "message": f"Hold {hold_id} not found for trip {trip_id}.",
-            }
-        if item_row["status"] != "HELD":
-            return {
-                "success": False,
-                "error": "HOLD_NOT_ACTIVE",
-                "message": f"Hold {hold_id} has status {item_row['status']} and cannot be paid.",
-            }
-        expires_at = item_row["hold_expires_at"]
-        if expires_at is None or _utc_now() >= datetime.fromisoformat(expires_at):
-            return {
-                "success": False,
-                "error": "HOLD_EXPIRED",
-                "message": f"Hold {hold_id} has expired. Place a new hold first.",
-            }
+        err, amount_paise, _ = await _validate_hold_for_payment(db, trip_id, hold_id)
+        if err is not None or amount_paise is None:
+            return err  # type: ignore[return-value]
 
         if method_norm not in VALID_PAYMENT_METHODS:
             return {
@@ -1212,41 +1286,6 @@ async def simulate_payment(
                 "error": "INVALID_PAYMENT_METHOD",
                 "message": f"payment_method must be one of {', '.join(VALID_PAYMENT_METHODS)}.",
             }
-
-        amount_paise = int(item_row["price_paise"])
-        summary = await get_ledger_summary(db, trip_id)
-        if summary["available_paise"] < 0 or amount_paise > int(summary["budget_paise"]):
-            return {
-                "success": False,
-                "error": "BUDGET_EXCEEDED",
-                "message": "Held item price violates trip budget limits.",
-            }
-
-        async with db.execute(
-            "SELECT t.traveler_id, t.max_personal_budget_paise "
-            "FROM item_participants ip "
-            "JOIN travelers t ON t.traveler_id = ip.traveler_id "
-            "WHERE ip.item_id = ? AND t.trip_id = ?",
-            (hold_id, trip_id),
-        ) as cur:
-            participant_rows = await cur.fetchall()
-        if not participant_rows:
-            async with db.execute(
-                "SELECT traveler_id, max_personal_budget_paise FROM travelers WHERE trip_id = ?",
-                (trip_id,),
-            ) as cur:
-                participant_rows = await cur.fetchall()
-
-        if participant_rows and all(
-            r["max_personal_budget_paise"] is not None for r in participant_rows
-        ):
-            combined_caps = sum(int(r["max_personal_budget_paise"]) for r in participant_rows)
-            if amount_paise > combined_caps:
-                return {
-                    "success": False,
-                    "error": "PERSONAL_CAP_EXCEEDED",
-                    "message": "Held item price exceeds participating travelers' personal budget caps.",
-                }
 
         if scenario_norm not in VALID_PAYMENT_SCENARIOS:
             return {
@@ -1327,4 +1366,266 @@ async def simulate_payment(
             "Simulated payment gateway timeout. Hold remains intact; "
             "retry payment with a new attempt or another payment method."
         ),
+    }
+
+
+async def initiate_payment(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    hold_id: str,
+    idempotency_key: str | None = None,
+    verification_code: str | None = None,
+) -> dict[str, Any]:
+    """Create an out-of-band AWAITING_PAYMENT intent for an active hold inside BEGIN IMMEDIATE."""
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        return {"success": False, "error": "TRIP_NOT_FOUND", "message": "trip_id must be non-empty."}
+
+    if idempotency_key is not None and (
+        not isinstance(idempotency_key, str) or not idempotency_key.strip()
+    ):
+        raise LedgerError("idempotency_key must be a non-empty string when provided")
+
+    clean_key = idempotency_key.strip() if idempotency_key is not None else None
+    now_iso = _utc_now().isoformat()
+
+    async with begin_immediate(db):
+        async with db.execute(
+            "SELECT trip_id FROM trips WHERE trip_id = ?",
+            (trip_id,),
+        ) as cur:
+            trip_row = await cur.fetchone()
+        if trip_row is None:
+            return {"success": False, "error": "TRIP_NOT_FOUND", "message": f"Trip not found: {trip_id}"}
+
+        await verify_trip_code(db, trip_id, verification_code)
+
+        if clean_key is not None:
+            async with db.execute(
+                "SELECT payment_id, trip_id, hold_id, amount_paise, payment_method, status, idempotency_key, created_at "
+                "FROM payments WHERE idempotency_key = ?",
+                (clean_key,),
+            ) as cur:
+                existing_pay = await cur.fetchone()
+            if existing_pay is not None:
+                if existing_pay["trip_id"] != trip_id or existing_pay["hold_id"] != hold_id:
+                    raise IdempotencyConflictError(
+                        "Payment idempotency_key reused for a different trip or hold"
+                    )
+                cached_amount = int(existing_pay["amount_paise"])
+                return {
+                    "success": True,
+                    "idempotent_replay": True,
+                    "payment_intent_id": existing_pay["payment_id"],
+                    "payment_id": existing_pay["payment_id"],
+                    "trip_id": existing_pay["trip_id"],
+                    "hold_id": existing_pay["hold_id"],
+                    "amount_paise": cached_amount,
+                    "amount_rupees": format_rupees_decimal(cached_amount),
+                    "payment_method": existing_pay["payment_method"],
+                    "status": str(existing_pay["status"]),
+                    "idempotency_key": existing_pay["idempotency_key"],
+                    "created_at": existing_pay["created_at"],
+                }
+
+        err, amount_paise, _ = await _validate_hold_for_payment(db, trip_id, hold_id)
+        if err is not None or amount_paise is None:
+            return err  # type: ignore[return-value]
+
+        payment_intent_id = f"PAY-{uuid.uuid4().hex[:12].upper()}"
+        await db.execute(
+            "INSERT INTO payments "
+            "(payment_id, trip_id, hold_id, amount_paise, payment_method, status, idempotency_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                payment_intent_id,
+                trip_id,
+                hold_id,
+                amount_paise,
+                "PENDING",
+                "AWAITING_PAYMENT",
+                clean_key,
+                now_iso,
+            ),
+        )
+
+    return {
+        "success": True,
+        "payment_intent_id": payment_intent_id,
+        "payment_id": payment_intent_id,
+        "trip_id": trip_id,
+        "hold_id": hold_id,
+        "amount_paise": amount_paise,
+        "amount_rupees": format_rupees_decimal(amount_paise),
+        "payment_method": "PENDING",
+        "status": "AWAITING_PAYMENT",
+        "idempotency_key": clean_key,
+        "created_at": now_iso,
+    }
+
+
+async def check_payment_status(
+    db: aiosqlite.Connection,
+    trip_id: str,
+    payment_intent_id: str,
+    verification_code: str | None = None,
+) -> dict[str, Any]:
+    """Check current payment intent status scoped strictly to (trip_id, payment_intent_id)."""
+    if not isinstance(trip_id, str) or not trip_id.strip():
+        return {"success": False, "error": "TRIP_NOT_FOUND", "message": "trip_id must be non-empty."}
+    if not isinstance(payment_intent_id, str) or not payment_intent_id.strip():
+        return {
+            "success": False,
+            "error": "PAYMENT_NOT_FOUND",
+            "message": "payment_intent_id must be non-empty.",
+        }
+
+    async with db.execute(
+        "SELECT trip_id FROM trips WHERE trip_id = ?",
+        (trip_id,),
+    ) as cur:
+        trip_row = await cur.fetchone()
+    if trip_row is None:
+        return {"success": False, "error": "TRIP_NOT_FOUND", "message": f"Trip not found: {trip_id}"}
+
+    await verify_trip_code(db, trip_id, verification_code)
+
+    async with db.execute(
+        "SELECT payment_id, trip_id, hold_id, amount_paise, payment_method, status, created_at "
+        "FROM payments WHERE payment_id = ? AND trip_id = ?",
+        (payment_intent_id.strip(), trip_id),
+    ) as cur:
+        row = await cur.fetchone()
+
+    if row is None:
+        return {
+            "success": False,
+            "error": "PAYMENT_NOT_FOUND",
+            "message": "Payment intent not found for this trip.",
+        }
+
+    amount_paise = int(row["amount_paise"])
+    return {
+        "success": True,
+        "payment_intent_id": row["payment_id"],
+        "payment_id": row["payment_id"],
+        "trip_id": row["trip_id"],
+        "hold_id": row["hold_id"],
+        "amount_paise": amount_paise,
+        "amount_rupees": format_rupees_decimal(amount_paise),
+        "payment_method": row["payment_method"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+    }
+
+
+async def get_oob_payment_page_data(
+    db: aiosqlite.Connection,
+    payment_intent_id: str,
+) -> dict[str, Any] | None:
+    """Fetch public checkout display metadata for GET /pay/{payment_intent_id}."""
+    if not isinstance(payment_intent_id, str) or not payment_intent_id.strip():
+        return None
+    async with db.execute(
+        "SELECT p.payment_id, p.trip_id, p.hold_id, p.amount_paise, p.payment_method, p.status, "
+        "COALESCE(i.title, 'Trip Booking Hold') AS item_title, t.destination AS destination "
+        "FROM payments p "
+        "JOIN trips t ON t.trip_id = p.trip_id "
+        "LEFT JOIN itinerary_items i ON i.item_id = p.hold_id AND i.trip_id = p.trip_id "
+        "WHERE p.payment_id = ?",
+        (payment_intent_id.strip(),),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return None
+    amount_paise = int(row["amount_paise"])
+    return {
+        "payment_intent_id": row["payment_id"],
+        "hold_id": row["hold_id"],
+        "amount_paise": amount_paise,
+        "amount_rupees": format_rupees_decimal(amount_paise),
+        "payment_method": row["payment_method"],
+        "status": row["status"],
+        "item_title": row["item_title"],
+        "destination": row["destination"],
+    }
+
+
+async def submit_oob_payment(
+    db: aiosqlite.Connection,
+    payment_intent_id: str,
+    pin: str,
+    payment_method: str = "UPI",
+) -> dict[str, Any]:
+    """Process out-of-band checkout PIN submission inside BEGIN IMMEDIATE without storing or logging the PIN."""
+    if not isinstance(payment_intent_id, str) or not payment_intent_id.strip():
+        return {"found": False}
+
+    method_norm = str(payment_method or "UPI").strip().upper()
+    if method_norm not in VALID_PAYMENT_METHODS:
+        method_norm = "UPI"
+    pin_ok = str(pin or "").strip() == "1234"
+
+    async with begin_immediate(db):
+        async with db.execute(
+            "SELECT payment_id, trip_id, hold_id, amount_paise, payment_method, status "
+            "FROM payments WHERE payment_id = ?",
+            (payment_intent_id.strip(),),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return {"found": False}
+
+        amount_paise = int(row["amount_paise"])
+        if row["status"] == "SUCCEEDED":
+            return {
+                "found": True,
+                "payment_intent_id": row["payment_id"],
+                "hold_id": row["hold_id"],
+                "amount_paise": amount_paise,
+                "amount_rupees": format_rupees_decimal(amount_paise),
+                "payment_method": row["payment_method"],
+                "status": "SUCCEEDED",
+            }
+
+        async with db.execute(
+            "SELECT status, hold_expires_at FROM itinerary_items WHERE item_id = ? AND trip_id = ?",
+            (row["hold_id"], row["trip_id"]),
+        ) as cur:
+            hold_row = await cur.fetchone()
+        hold_expired = (
+            hold_row is None
+            or hold_row["status"] != "HELD"
+            or hold_row["hold_expires_at"] is None
+            or _utc_now() >= datetime.fromisoformat(hold_row["hold_expires_at"])
+        )
+        if hold_expired:
+            await db.execute(
+                "UPDATE payments SET status = 'DECLINED', payment_method = ? WHERE payment_id = ? AND trip_id = ?",
+                (method_norm, row["payment_id"], row["trip_id"]),
+            )
+            return {
+                "found": True,
+                "payment_intent_id": row["payment_id"],
+                "hold_id": row["hold_id"],
+                "amount_paise": amount_paise,
+                "amount_rupees": format_rupees_decimal(amount_paise),
+                "payment_method": method_norm,
+                "status": "DECLINED",
+                "reason": "Hold is no longer active or has expired.",
+            }
+
+        new_status = "SUCCEEDED" if pin_ok else "DECLINED"
+        await db.execute(
+            "UPDATE payments SET status = ?, payment_method = ? WHERE payment_id = ? AND trip_id = ?",
+            (new_status, method_norm, row["payment_id"], row["trip_id"]),
+        )
+
+    return {
+        "found": True,
+        "payment_intent_id": row["payment_id"],
+        "hold_id": row["hold_id"],
+        "amount_paise": amount_paise,
+        "amount_rupees": format_rupees_decimal(amount_paise),
+        "payment_method": method_norm,
+        "status": new_status,
     }
