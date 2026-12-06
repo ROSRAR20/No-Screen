@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import io
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ from typing import Annotated, Any, AsyncIterator
 from urllib.parse import quote
 
 import aiosqlite
+import qrcode
 from dotenv import load_dotenv
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -569,6 +571,20 @@ async def hold_option(
         _raise_tool_error(exc)
 
 
+def _generate_unicode_qr(url: str) -> str:
+    """Render a compact Unicode half-block QR code for monospace fenced code blocks."""
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        border=2,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    buf = io.StringIO()
+    qr.print_ascii(out=buf, invert=True)
+    return buf.getvalue()
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         readOnlyHint=False,
@@ -600,15 +616,19 @@ async def initiate_payment(
             )
             intent_id = str(res["payment_intent_id"])
             payment_url = f"{base_url}/pay/{intent_id}"
+            qr_text = _generate_unicode_qr(payment_url)
             qr_code_url = (
                 "https://api.qrserver.com/v1/create-qr-code/?size=220x220&data="
                 + quote(payment_url, safe="")
             )
             res["payment_url"] = payment_url
+            res["qr_code_text"] = qr_text
             res["qr_code_url"] = qr_code_url
             res["assistant_instruction"] = (
-                "Present the payment_url / QR code to the user. Wait for them to complete "
-                "payment on the webpage, then call check_payment_status before commit_hold."
+                "Display the clickable payment_url AND render qr_code_text verbatim inside "
+                "a plain fenced code block (```) without altering any spaces or line breaks "
+                "so the user can scan it. Wait for the user to complete payment on the "
+                "webpage, then call check_payment_status before commit_hold."
             )
         return _sanitize_rupee_fields(res)
     except Exception as exc:

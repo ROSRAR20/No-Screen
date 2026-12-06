@@ -382,7 +382,10 @@ async def test_oob_payment_full_flow_decline_then_approve(mcp_ctx, monkeypatch):
     assert intent["amount_rupees"] == "₹12,000"
     pid = intent["payment_intent_id"]
     assert intent["payment_url"] == f"https://hipb-test.example.com/pay/{pid}"
+    assert isinstance(intent["qr_code_text"], str) and len(intent["qr_code_text"]) > 20
+    assert any(ch in intent["qr_code_text"] for ch in ("█", "▀", "▄"))
     assert "api.qrserver.com/v1/create-qr-code" in intent["qr_code_url"]
+    assert "qr_code_text verbatim" in intent["assistant_instruction"]
     assert "check_payment_status" in intent["assistant_instruction"]
 
     # Idempotency replay returns same intent with no duplicate rows
@@ -535,3 +538,41 @@ async def test_oob_payment_isolation_404_and_no_pin_in_mcp_schema(mcp_ctx):
     assert missing_get.status_code == 404
     missing_post = client.post("/pay/PAY-DOESNOTEXIST/submit", data={"pin": "1234"})
     assert missing_post.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_initiate_payment_generates_unicode_qr_and_clean_url(mcp_ctx, monkeypatch):
+    """Verify initiate_payment strips trailing slashes from PUBLIC_BASE_URL and returns a Unicode half-block QR."""
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://no-screen-mcp.onrender.com///")
+    ctx, _ = mcp_ctx
+    await create_trip(ctx, "trip-qr-1", "Goa", 3_000_000, "init-qr-1")
+    hold = await hold_option(
+        ctx,
+        trip_id="trip-qr-1",
+        item_id="hold-qr-1",
+        category="HOTEL",
+        title="Coastal Palms Goa",
+        price_paise=800_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-qr-key",
+        expected_version=1,
+    )
+
+    res = await initiate_payment(
+        ctx,
+        trip_id="trip-qr-1",
+        hold_id=hold["hold_id"],
+        idempotency_key="pay-qr-key",
+    )
+    assert res["success"] is True
+    url = res["payment_url"]
+    assert url == f"https://no-screen-mcp.onrender.com/pay/{res['payment_intent_id']}"
+    assert "//" not in url.split("://", 1)[1]
+
+    qr_text = res["qr_code_text"]
+    assert isinstance(qr_text, str) and qr_text.strip() != ""
+    assert any(block in qr_text for block in ("█", "▀", "▄"))
+    assert "```" in res["assistant_instruction"]

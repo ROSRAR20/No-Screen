@@ -9,3 +9,4 @@ livekit-plugins-groq
 livekit-plugins-google
 livekit-plugins-silero
 python-dotenv
+qrcode>=7.4
