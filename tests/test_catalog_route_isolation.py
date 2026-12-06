@@ -507,3 +507,177 @@ async def test_mcp_search_and_hold_bom_blr_balanced_and_convenience_plus_goa_air
     assert goi["destination_airport"] == "GOI (Dabolim - South Goa)"
     assert gox["destination_airport"] == "GOX (Mopa - North Goa)"
     assert goi["item_id"] != gox["item_id"]
+
+
+@pytest.mark.asyncio
+async def test_mode_time_window_gaps_and_graceful_fallback(db):
+    """Verify intentional mode time-window gaps relax gracefully with exact metadata and alternative modes."""
+    from types import SimpleNamespace
+    from backend.mcp_server import (
+        AppContext,
+        create_trip as mcp_create_trip,
+        search_top_three_options as mcp_search_top_three_options,
+    )
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-gap-check", "Goa", 15_000_000, "init-gap-check")
+
+    # 1. flight + late_night -> exact_time_match == False, 3 fallback flights, alternative_modes_in_window == ["train", "bus"]
+    fli_late = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-gap-check",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-13T00:00:00+05:30",
+        end_iso="2026-12-13T23:59:00+05:30",
+        time_window="late_night",
+    )
+    assert fli_late["exact_time_match"] is False
+    assert len(fli_late["options"]) == 3
+    assert fli_late["alternative_modes_in_window"] == ["train", "bus"]
+    assert "No flight departures in the late_night window on 2026-12-13" in fli_late["fallback_reason"]
+    for opt in fli_late["options"]:
+        assert opt["item_id"].startswith("FLI:BLR:")
+        assert opt["total_price_paise"] % 100 == 0
+
+    # 2. train + afternoon -> exact_time_match == False, 3 fallback trains, alternative_modes_in_window == ["flight", "bus"]
+    trn_aft = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-gap-check",
+        category="TRAIN",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-13T00:00:00+05:30",
+        end_iso="2026-12-13T23:59:00+05:30",
+        time_window="afternoon",
+    )
+    assert trn_aft["exact_time_match"] is False
+    assert len(trn_aft["options"]) == 3
+    assert trn_aft["alternative_modes_in_window"] == ["flight", "bus"]
+    assert "No train departures in the afternoon window on 2026-12-13" in trn_aft["fallback_reason"]
+    for opt in trn_aft["options"]:
+        assert opt["item_id"].startswith("TRN:BLR:GOA:2026-12-13:")
+        assert opt["total_price_paise"] % 100 == 0
+
+    # 3. bus + morning -> exact_time_match == False, 3 fallback buses, alternative_modes_in_window == ["flight", "train"]
+    bus_morn = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-gap-check",
+        category="BUS",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-13T00:00:00+05:30",
+        end_iso="2026-12-13T23:59:00+05:30",
+        time_window="morning",
+    )
+    assert bus_morn["exact_time_match"] is False
+    assert len(bus_morn["options"]) == 3
+    assert bus_morn["alternative_modes_in_window"] == ["flight", "train"]
+    assert "No bus departures in the morning window on 2026-12-13" in bus_morn["fallback_reason"]
+    for opt in bus_morn["options"]:
+        assert opt["item_id"].startswith("BUS:BLR:GOA:2026-12-13:")
+        assert opt["total_price_paise"] % 100 == 0
+
+    # Exact time match cases return exact_time_match == True and fallback_reason is None
+    fli_morn = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-gap-check",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-13T00:00:00+05:30",
+        end_iso="2026-12-13T23:59:00+05:30",
+        time_window="morning",
+    )
+    assert fli_morn["exact_time_match"] is True
+    assert fli_morn["fallback_reason"] is None
+    assert len(fli_morn["options"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_hero_iata_codes_and_unlisted_city_pair_deterministic(db):
+    """Verify all 12 hero city IATA codes and deterministic integer-paise fallback for unlisted cities (Hyderabad -> Udaipur)."""
+    from types import SimpleNamespace
+    from backend.mcp_server import (
+        AppContext,
+        create_trip as mcp_create_trip,
+        search_top_three_options as mcp_search_top_three_options,
+    )
+
+    expected_iata = {
+        "Bengaluru": "BLR",
+        "Mumbai": "BOM",
+        "Dabolim": "GOI",
+        "Mopa": "GOX",
+        "Coimbatore": "CJB",
+        "Delhi": "DEL",
+        "Jaipur": "JAI",
+        "Hyderabad": "HYD",
+        "Kochi": "COK",
+        "Chennai": "MAA",
+        "Kolkata": "CCU",
+        "Pune": "PNQ",
+        "Ahmedabad": "AMD",
+    }
+    for city, code in expected_iata.items():
+        assert normalize_airport_code(city) == code
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-udaipur", "Udaipur", 20_000_000, "init-udaipur")
+
+    # Unlisted city pair Hyderabad -> Udaipur returns 3 deterministic options per mode with exact integer paise
+    for mode, prefix in (("FLIGHT", "FLI"), ("TRAIN", "TRN"), ("BUS", "BUS")):
+        res1 = await mcp_search_top_three_options(
+            ctx,
+            trip_id="trip-udaipur",
+            category=mode,
+            destination="Udaipur",
+            origin="Hyderabad",
+            start_iso="2026-12-18T00:00:00+05:30",
+            end_iso="2026-12-18T23:59:00+05:30",
+        )
+        res2 = await mcp_search_top_three_options(
+            ctx,
+            trip_id="trip-udaipur",
+            category=mode,
+            destination="Udaipur",
+            origin="Hyderabad",
+            start_iso="2026-12-18T00:00:00+05:30",
+            end_iso="2026-12-18T23:59:00+05:30",
+        )
+        assert len(res1["options"]) == 3
+        assert res1["options"] == res2["options"]
+        for opt in res1["options"]:
+            assert type(opt["total_price_paise"]) is int
+            assert opt["total_price_paise"] % 100 == 0
+            assert opt["item_id"].startswith(f"{prefix}:HYD:UDA:2026-12-18:")
+
+    # 3 hotels with pricing_basis == "total_for_all_travelers" and 3 activities for unlisted city Udaipur
+    hotels = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-udaipur",
+        category="HOTEL",
+        destination="Udaipur",
+        start_iso="2026-12-18T14:00:00+05:30",
+        end_iso="2026-12-20T11:00:00+05:30",
+        nights=2,
+    )
+    assert len(hotels["options"]) == 3
+    for h in hotels["options"]:
+        assert h["pricing_basis"] == "total_for_all_travelers"
+        assert type(h["total_price_paise"]) is int
+        assert h["total_price_paise"] % 100 == 0
+
+    activities = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-udaipur",
+        category="ACTIVITY",
+        destination="Udaipur",
+        start_iso="2026-12-19T00:00:00+05:30",
+        end_iso="2026-12-19T23:59:00+05:30",
+    )
+    assert len(activities["options"]) == 3
+    for a in activities["options"]:
+        assert type(a["total_price_paise"]) is int
+        assert a["total_price_paise"] % 100 == 0

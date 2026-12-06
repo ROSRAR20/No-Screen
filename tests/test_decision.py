@@ -585,20 +585,30 @@ async def test_expanded_destinations_hotels_and_activities(db):
 
 @pytest.mark.asyncio
 async def test_expanded_time_windows_and_return_evening_slots(db):
-    """Expanded catalog covers morning, afternoon, and evening slots across modes and return legs."""
-    from backend.catalog import get_buses, get_trains
+    """Expanded catalog enforces mode-specific time-slot coverage, intentional gaps, and evening return legs."""
+    from backend.catalog import classify_time_window, get_buses, get_trains
 
     for orig, dest in (("BLR", "GOA"), ("GOA", "BLR")):
         flights = get_flights(dest, origin=orig)
         trains = get_trains(dest, origin=orig)
         buses = get_buses(dest, origin=orig)
+
+        assert len([o for o in flights if classify_time_window(o["departure_hour"]) == "morning"]) >= 3
+        assert len([o for o in flights if classify_time_window(o["departure_hour"]) == "afternoon"]) >= 3
+        assert len([o for o in flights if classify_time_window(o["departure_hour"]) == "evening"]) >= 3
+        assert len([o for o in flights if classify_time_window(o["departure_hour"]) == "late_night"]) == 0
+
+        assert len([o for o in trains if classify_time_window(o["departure_hour"]) == "morning"]) >= 3
+        assert len([o for o in trains if classify_time_window(o["departure_hour"]) == "afternoon"]) == 0
+        assert len([o for o in trains if classify_time_window(o["departure_hour"]) == "evening"]) >= 3
+        assert len([o for o in trains if classify_time_window(o["departure_hour"]) == "late_night"]) >= 3
+
+        assert len([o for o in buses if classify_time_window(o["departure_hour"]) == "morning"]) == 0
+        assert len([o for o in buses if classify_time_window(o["departure_hour"]) == "afternoon"]) >= 3
+        assert len([o for o in buses if classify_time_window(o["departure_hour"]) == "evening"]) >= 3
+        assert len([o for o in buses if classify_time_window(o["departure_hour"]) == "late_night"]) >= 3
+
         for opts in (flights, trains, buses):
-            morning = [o for o in opts if 8.0 <= o["departure_hour"] < 12.0]
-            afternoon = [o for o in opts if 12.0 <= o["departure_hour"] < 17.0]
-            evening = [o for o in opts if o["departure_hour"] >= 17.0]
-            assert len(morning) >= 3
-            assert len(afternoon) >= 3
-            assert len(evening) >= 3
             assert all("cancel_fee_bps" in o for o in opts)
 
     assert len(get_hotels("Goa")) >= 15

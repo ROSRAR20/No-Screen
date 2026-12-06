@@ -284,12 +284,13 @@ async def search_top_three_options(
     nights: Annotated[int, Field(description="Number of nights for HOTEL searches (defaults to 1).")] = 1,
     travelers_count: Annotated[int, Field(description="Number of travelers for FLIGHT/TRAIN/BUS/ACTIVITY pricing (if omitted or 1, automatically uses the trip's recorded travelers count when > 1).")] = 1,
     prefer_nonstop: Annotated[bool, Field(description="Whether to boost nonstop options in Balanced ranking.")] = False,
+    time_window: Annotated[str | None, Field(description="Optional departure time window for FLIGHT/TRAIN/BUS: 'morning' (05:00-11:59), 'afternoon' (12:00-16:59), 'evening' (17:00-21:59), or 'late_night' (22:00-04:59). Relaxes gracefully with fallback metadata if the mode has no departures in that window.")] = None,
     verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Search the catalog and return at most 3 ranked Rule-of-Three options (best_value, balanced, convenience).
 
     Precondition: departure_date (in start_iso/end_iso) must match the user's explicit preference (depart on trip start date with morning/afternoon/evening timing vs. the evening before), never assumed.
-    Automatically filters out options exceeding available_paise, honors saved rejection_notes, and prevents overlapping activities.
+    Automatically filters out options exceeding available_paise, honors saved rejection_notes, prevents overlapping activities, and relaxes time_window gracefully with fallback_reason and alternative_modes_in_window when an intentional mode gap is hit.
     Always speak the departure date and the exact arrival airport (e.g. Dabolim GOI vs Mopa GOX) when presenting flight choices.
     """
     try:
@@ -306,6 +307,7 @@ async def search_top_three_options(
             nights=nights,
             travelers_count=travelers_count,
             prefer_nonstop=prefer_nonstop,
+            time_window=time_window,
         )
         payload = result.model_dump()
         cat_norm = normalize_category(category)
@@ -347,6 +349,17 @@ async def search_top_three_options(
                         f"{dep_date_str}:{flight_item['flight_number']}"
                     )
                     opt["item_id"] = opt["option_id"]
+        elif cat_norm in ("TRAIN", "BUS"):
+            for opt in payload.get("options", []):
+                svc_item = get_item(str(opt.get("option_id", "")))
+                if svc_item:
+                    opt["departure_date"] = svc_item["departure_date"]
+                    opt["departure_date_str"] = svc_item["departure_date_str"]
+                    opt["departure_time"] = svc_item["departure_time"]
+                    opt["arrival_time"] = svc_item["arrival_time"]
+                    opt["route_tag"] = svc_item["route_tag"]
+                    opt["time_window"] = svc_item["time_window"]
+                opt["item_id"] = opt["option_id"]
         elif cat_norm == "HOTEL":
             for opt in payload.get("options", []):
                 opt["pricing_basis"] = "total_for_all_travelers"

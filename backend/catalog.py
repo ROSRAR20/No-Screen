@@ -15,6 +15,7 @@ _ROUTE_ALIASES: dict[str, str] = {
     "bangalore": "BLR",
     "goa": "GOA",
     "goi": "GOA",
+    "gox": "GOA",
     "del": "DEL",
     "delhi": "DEL",
     "new delhi": "DEL",
@@ -31,10 +32,91 @@ _ROUTE_ALIASES: dict[str, str] = {
     "cjb": "CJB",
     "coimbatore": "CJB",
     "coi": "CJB",
+    "maa": "MAA",
+    "chennai": "MAA",
+    "madras": "MAA",
+    "ccu": "CCU",
+    "kolkata": "CCU",
+    "calcutta": "CCU",
+    "pnq": "PNQ",
+    "pune": "PNQ",
+    "poona": "PNQ",
+    "amd": "AMD",
+    "ahmedabad": "AMD",
     "coorg": "COORG",
     "kodagu": "COORG",
     "madikeri": "COORG",
 }
+
+TIME_WINDOWS: tuple[str, ...] = ("morning", "afternoon", "evening", "late_night")
+TIME_WINDOW_BOUNDS: dict[str, tuple[float, float]] = {
+    "morning": (5.0, 12.0),
+    "afternoon": (12.0, 17.0),
+    "evening": (17.0, 22.0),
+    "late_night": (22.0, 5.0),
+}
+MODE_ACTIVE_WINDOWS: dict[str, tuple[str, ...]] = {
+    "FLIGHT": ("morning", "afternoon", "evening"),   # NO late_night
+    "TRAIN": ("morning", "evening", "late_night"),   # NO afternoon
+    "BUS": ("afternoon", "evening", "late_night"),   # NO morning
+}
+_MODE_DISPLAY_NAMES: dict[str, str] = {
+    "FLIGHT": "flight",
+    "TRAIN": "train",
+    "BUS": "bus",
+}
+
+
+def classify_time_window(departure_hour: float) -> str:
+    """Classify a 24h decimal departure hour into morning, afternoon, evening, or late_night."""
+    hr = float(departure_hour) % 24.0
+    if 5.0 <= hr < 12.0:
+        return "morning"
+    if 12.0 <= hr < 17.0:
+        return "afternoon"
+    if 17.0 <= hr < 22.0:
+        return "evening"
+    return "late_night"
+
+
+def normalize_time_window(time_window: str | None) -> str | None:
+    """Normalize time window aliases like 'morning', 'late night', 'night' into canonical keys."""
+    if time_window is None:
+        return None
+    cleaned = re.sub(r"[\s\-]+", "_", time_window.strip().lower())
+    if not cleaned:
+        return None
+    if cleaned in ("night", "red_eye", "latenight"):
+        cleaned = "late_night"
+    if cleaned not in TIME_WINDOWS:
+        raise ValueError(
+            f"Unsupported time_window {time_window!r}. Must be one of {', '.join(TIME_WINDOWS)}."
+        )
+    return cleaned
+
+
+def alternative_modes_for_window(category: str, time_window: str) -> list[str]:
+    """Return lowercase transport mode names (other than category) operating in time_window."""
+    cat = normalize_category(category)
+    return [
+        _MODE_DISPLAY_NAMES[mode]
+        for mode in ("FLIGHT", "TRAIN", "BUS")
+        if mode != cat and time_window in MODE_ACTIVE_WINDOWS[mode]
+    ]
+
+
+def distance_to_time_window_hours(departure_hour: float, time_window: str) -> float:
+    """Circular distance in hours from departure_hour to the target [start, end) window."""
+    if classify_time_window(departure_hour) == time_window:
+        return 0.0
+    hr = float(departure_hour) % 24.0
+    start, end = TIME_WINDOW_BOUNDS[time_window]
+
+    def _circ_dist(a: float, b: float) -> float:
+        d = abs(a - b) % 24.0
+        return min(d, 24.0 - d)
+
+    return round(min(_circ_dist(hr, start), _circ_dist(hr, end)), 4)
 
 _CATEGORY_ALIASES: dict[str, str] = {
     "flight": "FLIGHT",
@@ -109,6 +191,17 @@ _AIRPORT_ALIASES: dict[str, str] = {
     "cjb": "CJB",
     "coimbatore": "CJB",
     "coi": "CJB",
+    "maa": "MAA",
+    "chennai": "MAA",
+    "madras": "MAA",
+    "ccu": "CCU",
+    "kolkata": "CCU",
+    "calcutta": "CCU",
+    "pnq": "PNQ",
+    "pune": "PNQ",
+    "poona": "PNQ",
+    "amd": "AMD",
+    "ahmedabad": "AMD",
     "myq": "MYQ",
     "coorg": "MYQ",
     "kodagu": "MYQ",
@@ -173,6 +266,10 @@ _AIRPORT_INFO: dict[str, tuple[str, str, str, str]] = {
     "COK": ("COK", "COK (Cochin Intl)", "Cochin Intl (COK)", "Cochin International Airport"),
     "JAI": ("JAI", "JAI (Jaipur Intl)", "Jaipur Intl (JAI)", "Jaipur International Airport"),
     "CJB": ("CJB", "CJB (Coimbatore Intl)", "Coimbatore (CJB)", "Coimbatore International Airport"),
+    "MAA": ("MAA", "MAA (Chennai Intl)", "Chennai (MAA)", "Chennai International Airport"),
+    "CCU": ("CCU", "CCU (Netaji Subhas Chandra Bose Intl)", "Kolkata (CCU)", "Netaji Subhas Chandra Bose International Airport"),
+    "PNQ": ("PNQ", "PNQ (Pune Intl)", "Pune (PNQ)", "Pune International Airport"),
+    "AMD": ("AMD", "AMD (Sardar Vallabhbhai Patel Intl)", "Ahmedabad (AMD)", "Sardar Vallabhbhai Patel International Airport"),
     "COORG": ("MYQ", "MYQ (Mysuru - Coorg Gateway)", "Mysuru (MYQ, Coorg Gateway)", "Mysuru Airport - Coorg Gateway"),
 }
 
@@ -233,9 +330,10 @@ def format_flight_date_fields(
     return result
 
 
-def _whole_rupee_paise(paise: float | int) -> int:
+def _whole_rupee_paise(paise: int | float) -> int:
     """Return an exact whole-rupee integer in paise (strictly divisible by 100)."""
-    return int(round(float(paise) / 100.0)) * 100
+    val = int(round(paise)) if isinstance(paise, float) else int(paise)
+    return ((val + 50) // 100) * 100
 
 
 def _format_flight_item_id(
@@ -261,27 +359,27 @@ def _build_flights_for_route(
     forced_dest_iata: str | None = None,
 ) -> list[dict[str, Any]]:
     specs = [
-        # 3 early-morning red-eyes (< 8.0)
-        ("IndiGo", "6E-101", 5.25, base_mins, 0, int(base_paise * 0.78), 2500, False, ["Early red-eye", "Non-stop"]),
-        ("Air India Express", "IX-204", 5.75, base_mins + 10, 0, int(base_paise * 0.82), 2000, False, ["Budget morning", "Non-stop"]),
-        ("Akasa Air", "QP-309", 6.5, base_mins + 5, 0, int(base_paise * 0.86), 1500, False, ["Dawn departure", "Non-stop"]),
-        # 7 full-day flights (>= 8.0) across budget, balanced, and convenience tiers
-        ("IndiGo", "6E-412", 8.5, base_mins + 95, 1, int(base_paise * 0.88), 1500, False, ["1-stop layover", "Morning budget"]),
-        ("Akasa Air", "QP-622", 10.5, base_mins, 0, int(base_paise * 1.02), 1000, False, ["Mid-morning", "Non-stop"]),
-        ("Air India", "AI-518", 12.25, base_mins + 115, 1, int(base_paise * 0.94), 1000, False, ["Midday 1-stop", "Free meal"]),
-        ("IndiGo", "6E-735", 14 + 40 / 60, base_mins - 5, 0, int(base_paise * 1.12), 1000, False, ["Fastest non-stop", "Afternoon"]),
-        ("Air India", "AI-840", 17 + 20 / 60, base_mins, 0, int(base_paise * 1.20), 500, True, ["Evening non-stop", "Baggage 25kg"]),
-        ("IndiGo", "6E-745", 19.5, base_mins, 0, int(base_paise * 1.18), 500, True, ["Evening 7:30 PM", "Non-stop"]),
-        ("IndiGo", "6E-990", 20.25, base_mins, 0, int(base_paise * 1.30), 250, True, ["Night non-stop", "Stretch seat"]),
-        ("Air India", "AI-901", 9.75, base_mins - 5, 0, int(base_paise * 1.45), 0, True, ["Zero cancel fee", "Flexible"]),
+        # 3 early-morning red-eyes (morning: 05:00-11:59)
+        ("IndiGo", "6E-101", 5.25, base_mins, 0, (base_paise * 78) // 100, 2500, False, ["Early red-eye", "Non-stop"]),
+        ("Air India Express", "IX-204", 5.75, base_mins + 10, 0, (base_paise * 82) // 100, 2000, False, ["Budget morning", "Non-stop"]),
+        ("Akasa Air", "QP-309", 6.5, base_mins + 5, 0, (base_paise * 86) // 100, 1500, False, ["Dawn departure", "Non-stop"]),
+        # Preserve original index ordering so idx=7 -> GOI (6E-735) and idx=8 -> GOX (AI-840); 0 late_night flights
+        ("IndiGo", "6E-412", 8.5, base_mins + 95, 1, (base_paise * 88) // 100, 1500, False, ["1-stop layover", "Morning budget"]),
+        ("Akasa Air", "QP-622", 10.5, base_mins, 0, (base_paise * 102) // 100, 1000, False, ["Mid-morning", "Non-stop"]),
+        ("Air India", "AI-518", 12.25, base_mins + 115, 1, (base_paise * 94) // 100, 1000, False, ["Midday 1-stop", "Free meal"]),
+        ("IndiGo", "6E-735", 14 + 40 / 60, base_mins - 5, 0, (base_paise * 112) // 100, 1000, False, ["Fastest non-stop", "Afternoon"]),
+        ("Air India", "AI-840", 17 + 20 / 60, base_mins, 0, (base_paise * 120) // 100, 500, True, ["Evening non-stop", "Baggage 25kg"]),
+        ("IndiGo", "6E-745", 19.5, base_mins, 0, (base_paise * 118) // 100, 500, True, ["Evening 7:30 PM", "Non-stop"]),
+        ("IndiGo", "6E-990", 20.25, base_mins, 0, (base_paise * 130) // 100, 250, True, ["Night non-stop", "Stretch seat"]),
+        ("Air India", "AI-901", 15.75, base_mins - 5, 0, (base_paise * 145) // 100, 0, True, ["Zero cancel fee", "Flexible"]),
     ]
     if include_extra_slots:
         specs.extend(
             [
-                ("Akasa Air", "QP-708", 13.5, base_mins, 0, int(base_paise * 1.06), 1000, False, ["Early afternoon", "Non-stop"]),
-                ("Air India Express", "IX-415", 16.0, base_mins + 10, 0, int(base_paise * 0.98), 1500, False, ["Late afternoon", "Non-stop"]),
-                ("IndiGo", "6E-812", 18.5, base_mins, 0, int(base_paise * 1.16), 500, True, ["Evening prime", "Non-stop"]),
-                ("Air India", "AI-944", 21.75, base_mins, 0, int(base_paise * 1.24), 0, True, ["Late evening", "Zero cancel fee"]),
+                ("Akasa Air", "QP-708", 13.5, base_mins, 0, (base_paise * 106) // 100, 1000, False, ["Early afternoon", "Non-stop"]),
+                ("Air India Express", "IX-415", 16.0, base_mins + 10, 0, (base_paise * 98) // 100, 1500, False, ["Late afternoon", "Non-stop"]),
+                ("IndiGo", "6E-812", 18.5, base_mins, 0, (base_paise * 116) // 100, 500, True, ["Evening prime", "Non-stop"]),
+                ("Air India", "AI-944", 21.75, base_mins, 0, (base_paise * 124) // 100, 0, True, ["Late evening", "Zero cancel fee"]),
             ]
         )
     flights: list[dict[str, Any]] = []
@@ -334,6 +432,7 @@ def _build_flights_for_route(
                 "airline": airline,
                 "flight_number": fnum,
                 "departure_hour": dep_hr,
+                "time_window": classify_time_window(dep_hr),
                 "arrival_hour": round(arr_total % 24.0, 2),
                 "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
@@ -469,6 +568,46 @@ _DEST_LOCALITIES: dict[str, list[tuple[str, str]]] = {
         ("Singanallur", "South Coimbatore"),
         ("Ukkadam", "South Coimbatore"),
     ],
+    "MAA": [
+        ("T Nagar", "Central"),
+        ("Mylapore", "Central"),
+        ("Adyar", "South Chennai"),
+        ("Guindy", "South Chennai"),
+        ("Nungambakkam", "Central"),
+        ("Besant Nagar", "South Chennai"),
+        ("Anna Nagar", "North Chennai"),
+        ("OMR", "South Chennai"),
+    ],
+    "CCU": [
+        ("Park Street", "Central"),
+        ("Ballygunge", "South Kolkata"),
+        ("Salt Lake", "East Kolkata"),
+        ("New Town", "East Kolkata"),
+        ("Alipore", "South Kolkata"),
+        ("Esplanade", "Central"),
+        ("Gariahat", "South Kolkata"),
+        ("Howrah Riverfront", "West Kolkata"),
+    ],
+    "PNQ": [
+        ("Koregaon Park", "Central"),
+        ("Kalyani Nagar", "East Pune"),
+        ("Shivajinagar", "Central"),
+        ("Baner", "West Pune"),
+        ("Viman Nagar", "East Pune"),
+        ("Deccan Gymkhana", "Central"),
+        ("Kothrud", "West Pune"),
+        ("Camp", "Central"),
+    ],
+    "AMD": [
+        ("Navrangpura", "Central"),
+        ("SG Highway", "West Ahmedabad"),
+        ("Satellite", "West Ahmedabad"),
+        ("Sabarmati", "North Ahmedabad"),
+        ("Prahlad Nagar", "West Ahmedabad"),
+        ("CG Road", "Central"),
+        ("Bopal", "West Ahmedabad"),
+        ("Maninagar", "South Ahmedabad"),
+    ],
 }
 
 LOCALITY_TO_ZONE: dict[str, str] = {
@@ -491,37 +630,110 @@ def _locality_and_zone_for(code: str, label: str, idx: int) -> tuple[str, str]:
     return fallback[idx % len(fallback)]
 
 
+def _format_composite_transport_id(
+    prefix_tag: str,
+    origin_code: str,
+    dest_code: str,
+    departure_date: str,
+    service_code: str,
+) -> str:
+    dep_date_clean = departure_date.split("T", 1)[0]
+    code_up = service_code.strip().upper()
+    return f"{prefix_tag}:{origin_code}:{dest_code}:{dep_date_clean}:{code_up}"
+
+
+def _apply_transport_departure_date(
+    item: dict[str, Any],
+    prefix_tag: str,
+    code_field: str,
+    departure_date: str,
+) -> dict[str, Any]:
+    dep_date_clean = departure_date.split("T", 1)[0] or "2026-12-13"
+    orig_code = str(item.get("origin_code") or normalize_airport_code(item["origin"]))
+    dest_code = str(item.get("destination_code") or normalize_airport_code(item["destination"]))
+    svc_code = str(item[code_field])
+    composite_id = _format_composite_transport_id(
+        prefix_tag, orig_code, dest_code, dep_date_clean, svc_code
+    )
+    if item.get("option_id") == composite_id and item.get("item_id") == composite_id:
+        return dict(item)
+    clone = dict(item)
+    route_tag = f"{orig_code}:{dest_code}:{dep_date_clean}:{svc_code.strip().upper()}"
+    time_info = format_flight_date_fields(
+        f"{dep_date_clean}T00:00:00+05:30",
+        dep_hour=float(clone["departure_hour"]),
+        duration_mins=int(clone["duration_mins"]),
+    )
+    clone.update(
+        {
+            "option_id": composite_id,
+            "item_id": composite_id,
+            "departure_date": time_info["departure_date"],
+            "departure_date_str": time_info["departure_date_str"],
+            "departure_time": time_info["departure_time_iso"],
+            "arrival_time": time_info["arrival_time"],
+            "route_tag": route_tag,
+        }
+    )
+    return clone
+
+
 def _build_trains_for_route(
-    origin: str, dest: str, base_paise: int, base_mins: int
+    origin: str,
+    dest: str,
+    base_paise: int,
+    base_mins: int,
+    departure_date: str = "2026-12-13",
 ) -> list[dict[str, Any]]:
-    prefix = f"{origin}-{dest}"
+    orig_code = _resolve_iata_targets(origin)[0] or origin
+    dest_code = _resolve_iata_targets(dest)[0] or dest
+    dep_date_clean = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
+    # Intentional gap: morning (05:00-11:59), evening (17:00-21:59), late_night (22:00-04:59); NO afternoon (12:00-16:59)
     specs = [
-        ("Vande Bharat Express", "20601", 6.0, base_mins, 1, int(base_paise * 1.30), 1000, True, ["AC Chair Car", "Fastest rail"]),
-        ("Shatabdi Express", "12007", 7.5, base_mins + 35, 2, int(base_paise * 1.10), 1000, True, ["Breakfast included", "Day train"]),
-        ("Superfast AC 3-Tier", "12779", 14.5, base_mins + 140, 4, int(base_paise * 0.70), 500, True, ["3AC sleeper", "Value rail"]),
-        ("Overnight AC 2-Tier", "16595", 21.0, base_mins + 180, 5, int(base_paise * 0.95), 500, True, ["2AC berth", "Overnight"]),
-        ("Intercity Chair Car", "12678", 10.25, base_mins + 55, 2, int(base_paise * 0.85), 500, True, ["Morning departure", "Reserved seating"]),
-        ("Jan Shatabdi Express", "12051", 8.75, base_mins + 45, 2, int(base_paise * 0.80), 500, True, ["Morning AC", "Reserved seating"]),
-        ("Sampark Kranti AC", "12649", 11.5, base_mins + 110, 3, int(base_paise * 0.76), 500, True, ["Late morning", "3AC sleeper"]),
-        ("Garib Rath AC 3-Tier", "12215", 13.25, base_mins + 125, 3, int(base_paise * 0.72), 500, True, ["Afternoon budget", "All-AC train"]),
-        ("AC Double Decker", "22625", 16.5, base_mins + 70, 2, int(base_paise * 0.90), 500, True, ["Late afternoon", "Reclining seats"]),
-        ("Tejas AC Express", "22119", 18.25, base_mins + 15, 1, int(base_paise * 1.20), 500, True, ["Evening express", "Onboard catering"]),
-        ("Duronto AC Express", "12223", 19.75, base_mins + 90, 2, int(base_paise * 1.38), 0, True, ["Evening sleeper", "Zero cancel fee"]),
+        ("Vande Bharat Express", "20601", 6.0, base_mins, 1, (base_paise * 130) // 100, 1000, True, ["AC Chair Car", "Fastest rail"]),
+        ("Shatabdi Express", "12007", 7.5, base_mins + 35, 2, (base_paise * 110) // 100, 1000, True, ["Breakfast included", "Day train"]),
+        ("Jan Shatabdi Express", "12051", 8.75, base_mins + 45, 2, (base_paise * 80) // 100, 500, True, ["Morning AC", "Reserved seating"]),
+        ("Intercity Chair Car", "12678", 10.25, base_mins + 55, 2, (base_paise * 85) // 100, 500, True, ["Morning departure", "Reserved seating"]),
+        ("Sampark Kranti AC", "12649", 11.5, base_mins + 110, 3, (base_paise * 76) // 100, 500, True, ["Late morning", "3AC sleeper"]),
+        ("AC Double Decker", "22625", 17.5, base_mins + 70, 2, (base_paise * 90) // 100, 500, True, ["Early evening", "Reclining seats"]),
+        ("Tejas AC Express", "22119", 18.25, base_mins + 15, 1, (base_paise * 120) // 100, 500, True, ["Evening express", "Onboard catering"]),
+        ("Duronto AC Express", "12223", 19.75, base_mins + 90, 2, (base_paise * 138) // 100, 0, True, ["Evening sleeper", "Zero cancel fee"]),
+        ("Overnight AC 2-Tier", "16595", 21.0, base_mins + 180, 5, (base_paise * 95) // 100, 500, True, ["2AC berth", "Overnight"]),
+        ("Superfast AC 3-Tier", "12779", 22.5, base_mins + 140, 4, (base_paise * 70) // 100, 500, True, ["3AC sleeper", "Late night value"]),
+        ("Garib Rath AC 3-Tier", "12215", 23.5, base_mins + 125, 3, (base_paise * 72) // 100, 500, True, ["Late night AC", "Budget sleeper"]),
+        ("Rajdhani Night Express", "12951", 0.75, base_mins + 20, 1, (base_paise * 128) // 100, 500, True, ["Midnight express", "All-AC berths"]),
+        ("Konkan Overnight Mail", "12133", 2.25, base_mins + 150, 4, (base_paise * 75) // 100, 500, True, ["Post-midnight rail", "Confirmed berth"]),
     ]
     trains: list[dict[str, Any]] = []
-    for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
+    for name, num, dep_hr, dur, stops, price, fee_bps, refl, hl in specs:
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
         arr_total = dep_hr + (dur / 60.0)
+        composite_id = _format_composite_transport_id("TRN", orig_code, dest_code, dep_date_clean, num)
+        route_tag = f"{orig_code}:{dest_code}:{dep_date_clean}:{num.strip().upper()}"
+        time_info = format_flight_date_fields(
+            f"{dep_date_clean}T00:00:00+05:30",
+            dep_hour=dep_hr,
+            duration_mins=dur,
+        )
         trains.append(
             {
-                "option_id": f"TRN-{prefix}-{idx:02d}",
+                "option_id": composite_id,
+                "item_id": composite_id,
+                "route_tag": route_tag,
                 "category": "TRAIN",
                 "origin": origin,
                 "destination": dest,
+                "origin_code": orig_code,
+                "destination_code": dest_code,
                 "operator": "Indian Railways",
                 "train_number": num,
                 "departure_hour": dep_hr,
+                "time_window": classify_time_window(dep_hr),
+                "departure_date": time_info["departure_date"],
+                "departure_date_str": time_info["departure_date_str"],
+                "departure_time": time_info["departure_time_iso"],
+                "arrival_time": time_info["arrival_time"],
                 "arrival_hour": round(arr_total % 24.0, 2),
                 "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
@@ -564,36 +776,59 @@ def _build_trains() -> list[dict[str, Any]]:
 
 
 def _build_buses_for_route(
-    origin: str, dest: str, base_paise: int, base_mins: int
+    origin: str,
+    dest: str,
+    base_paise: int,
+    base_mins: int,
+    departure_date: str = "2026-12-13",
 ) -> list[dict[str, Any]]:
-    prefix = f"{origin}-{dest}"
+    orig_code = _resolve_iata_targets(origin)[0] or origin
+    dest_code = _resolve_iata_targets(dest)[0] or dest
+    dep_date_clean = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
+    # Intentional gap: afternoon (12:00-16:59), evening (17:00-21:59), late_night (22:00-04:59); NO morning (05:00-11:59)
     specs = [
-        ("IntrCity SmartBus AC Seater", "IC-104", 7.0, base_mins, 1, int(base_paise * 0.75), 1500, False, ["AC Seater", "On-time"]),
-        ("VRL Volvo AC Sleeper", "VRL-210", 21.5, base_mins + 45, 2, int(base_paise * 1.00), 1000, True, ["Volvo 9600", "Lower berth"]),
-        ("SRS Multi-Axle AC Sleeper", "SRS-318", 22.25, base_mins + 30, 1, int(base_paise * 1.10), 1000, True, ["Multi-axle", "Charging port"]),
-        ("Orange Tours Volvo B11R", "ORG-422", 20.0, base_mins + 60, 2, int(base_paise * 1.25), 500, True, ["Single sleeper", "Blanket & water"]),
-        ("Zingbus AC Executive", "ZNG-515", 14.0, base_mins + 20, 1, int(base_paise * 0.90), 500, True, ["Afternoon departure", "Live GPS"]),
-        ("KSRTC Airavat Club Class", "KSR-602", 8.5, base_mins + 10, 1, int(base_paise * 0.85), 500, True, ["Morning Volvo", "Semi-sleeper"]),
-        ("NueGo Electric AC Seater", "NGO-618", 10.0, base_mins + 15, 1, int(base_paise * 0.80), 0, True, ["Mid-morning EV", "Zero cancel fee"]),
-        ("Parveen Travels AC Seater", "PRV-640", 11.5, base_mins + 25, 2, int(base_paise * 0.88), 500, True, ["Late morning", "USB charging"]),
-        ("GreenLine AC Semi-Sleeper", "GRN-712", 13.0, base_mins + 35, 2, int(base_paise * 0.82), 500, True, ["Early afternoon", "Push-back seats"]),
-        ("National Travels Volvo AC", "NTL-745", 15.75, base_mins + 20, 1, int(base_paise * 0.95), 500, True, ["Late afternoon", "AC Sleeper"]),
-        ("InterCity Express Volvo", "ICE-805", 18.5, base_mins + 40, 2, int(base_paise * 1.05), 500, True, ["Evening departure", "Clean linen"]),
+        ("GreenLine AC Semi-Sleeper", "GRN-712", 12.5, base_mins + 35, 2, (base_paise * 82) // 100, 500, True, ["Early afternoon", "Push-back seats"]),
+        ("Zingbus AC Executive", "ZNG-515", 14.0, base_mins + 20, 1, (base_paise * 90) // 100, 500, True, ["Afternoon departure", "Live GPS"]),
+        ("National Travels Volvo AC", "NTL-745", 15.75, base_mins + 20, 1, (base_paise * 95) // 100, 500, True, ["Late afternoon", "AC Sleeper"]),
+        ("NueGo Electric AC Seater", "NGO-618", 16.5, base_mins + 15, 1, (base_paise * 80) // 100, 0, True, ["Afternoon EV", "Zero cancel fee"]),
+        ("InterCity Express Volvo", "ICE-805", 18.5, base_mins + 40, 2, (base_paise * 105) // 100, 500, True, ["Evening departure", "Clean linen"]),
+        ("Orange Tours Volvo B11R", "ORG-422", 20.0, base_mins + 60, 2, (base_paise * 125) // 100, 500, True, ["Single sleeper", "Blanket & water"]),
+        ("VRL Volvo AC Sleeper", "VRL-210", 21.5, base_mins + 45, 2, base_paise, 1000, True, ["Volvo 9600", "Lower berth"]),
+        ("SRS Multi-Axle AC Sleeper", "SRS-318", 22.25, base_mins + 30, 1, (base_paise * 110) // 100, 1000, True, ["Multi-axle", "Charging port"]),
+        ("IntrCity SmartBus AC Seater", "IC-104", 23.25, base_mins, 1, (base_paise * 75) // 100, 1500, False, ["Late night AC", "On-time"]),
+        ("KSRTC Airavat Club Class", "KSR-602", 0.5, base_mins + 10, 1, (base_paise * 85) // 100, 500, True, ["Midnight Volvo", "Semi-sleeper"]),
+        ("Parveen Travels AC Sleeper", "PRV-640", 2.0, base_mins + 25, 2, (base_paise * 88) // 100, 500, True, ["Post-midnight", "USB charging"]),
     ]
     buses: list[dict[str, Any]] = []
-    for idx, (name, num, dep_hr, dur, stops, price, fee_bps, refl, hl) in enumerate(specs, start=1):
+    for name, num, dep_hr, dur, stops, price, fee_bps, refl, hl in specs:
         hh = int(dep_hr)
         mm = int(round((dep_hr - hh) * 60))
         arr_total = dep_hr + (dur / 60.0)
+        composite_id = _format_composite_transport_id("BUS", orig_code, dest_code, dep_date_clean, num)
+        route_tag = f"{orig_code}:{dest_code}:{dep_date_clean}:{num.strip().upper()}"
+        time_info = format_flight_date_fields(
+            f"{dep_date_clean}T00:00:00+05:30",
+            dep_hour=dep_hr,
+            duration_mins=dur,
+        )
         buses.append(
             {
-                "option_id": f"BUS-{prefix}-{idx:02d}",
+                "option_id": composite_id,
+                "item_id": composite_id,
+                "route_tag": route_tag,
                 "category": "BUS",
                 "origin": origin,
                 "destination": dest,
+                "origin_code": orig_code,
+                "destination_code": dest_code,
                 "operator": name,
                 "bus_number": num,
                 "departure_hour": dep_hr,
+                "time_window": classify_time_window(dep_hr),
+                "departure_date": time_info["departure_date"],
+                "departure_date_str": time_info["departure_date_str"],
+                "departure_time": time_info["departure_time_iso"],
+                "arrival_time": time_info["arrival_time"],
                 "arrival_hour": round(arr_total % 24.0, 2),
                 "arrives_next_day": arr_total >= 24.0,
                 "duration_mins": dur,
@@ -672,6 +907,11 @@ def _build_transfers() -> list[dict[str, Any]]:
         ("BOM", "Mumbai", 95_000),
         ("DEL", "Delhi", 85_000),
         ("HYD", "Hyderabad", 80_000),
+        ("CJB", "Coimbatore", 75_000),
+        ("MAA", "Chennai", 85_000),
+        ("CCU", "Kolkata", 85_000),
+        ("PNQ", "Pune", 80_000),
+        ("AMD", "Ahmedabad", 75_000),
     ]
     transfers: list[dict[str, Any]] = []
     for code, label, base_paise in dests:
@@ -722,7 +962,7 @@ def _build_hotels_for_dest(code: str, label: str, base_night: int) -> list[dict[
 
 
 def _build_hotels() -> list[dict[str, Any]]:
-    """Seed 12 hotels per destination across 8 major Indian cities."""
+    """Seed 15 hotels per destination across 12 major Indian cities."""
     dests = [
         ("GOA", "Goa", 300_000),
         ("JAI", "Jaipur", 260_000),
@@ -732,6 +972,11 @@ def _build_hotels() -> list[dict[str, Any]]:
         ("BOM", "Mumbai", 360_000),
         ("DEL", "Delhi", 330_000),
         ("HYD", "Hyderabad", 290_000),
+        ("CJB", "Coimbatore", 240_000),
+        ("MAA", "Chennai", 300_000),
+        ("CCU", "Kolkata", 280_000),
+        ("PNQ", "Pune", 290_000),
+        ("AMD", "Ahmedabad", 270_000),
     ]
     hotels: list[dict[str, Any]] = []
     for code, label, base_night in dests:
@@ -787,7 +1032,7 @@ def _build_activities_for_dest(code: str, label: str, base_paise: int) -> list[d
 
 
 def _build_activities() -> list[dict[str, Any]]:
-    """Seed 12 activities per destination across 8 major Indian cities."""
+    """Seed 15 activities per destination across 12 major Indian cities."""
     dests = [
         ("GOA", "Goa", 120_000),
         ("JAI", "Jaipur", 100_000),
@@ -797,6 +1042,11 @@ def _build_activities() -> list[dict[str, Any]]:
         ("BOM", "Mumbai", 135_000),
         ("DEL", "Delhi", 110_000),
         ("HYD", "Hyderabad", 105_000),
+        ("CJB", "Coimbatore", 95_000),
+        ("MAA", "Chennai", 110_000),
+        ("CCU", "Kolkata", 105_000),
+        ("PNQ", "Pune", 105_000),
+        ("AMD", "Ahmedabad", 100_000),
     ]
     activities: list[dict[str, Any]] = []
     for code, label, base_paise in dests:
@@ -922,8 +1172,8 @@ def get_flights(
         next(iter(dest_iata_set)) if len(dest_iata_set) == 1 else dest_primary
     )
     dep_date_clean = eff_dep_date
-    base_paise = _seed_int(f"flight:{eff_orig}:{dest_primary}:{dep_date_clean}", 360_000, 540_000)
-    base_mins = _seed_int(f"dur:{eff_orig}:{dest_primary}:{dep_date_clean}", 65, 135)
+    base_paise = _whole_rupee_paise(_seed_int(f"flight:{eff_orig}:{dest_primary}", 360_000, 540_000))
+    base_mins = _seed_int(f"dur:{eff_orig}:{dest_primary}", 65, 135)
     generated = _build_flights_for_route(
         eff_orig,
         dest_primary,
@@ -953,7 +1203,29 @@ def get_item(item_id: str) -> dict[str, Any] | None:
         return None
 
     parts = raw.split(":")
-    if len(parts) < 5 or parts[0].upper() != "FLI":
+    if len(parts) < 5:
+        return None
+
+    prefix = parts[0].upper()
+    if prefix == "TRN":
+        orig_t = normalize_airport_code(parts[1])
+        dest_t = normalize_airport_code(parts[2])
+        dep_date_t = parts[3].split("T", 1)[0]
+        svc_t = ":".join(parts[4:]).strip().upper()
+        for cand in get_trains(dest_t, origin=orig_t, departure_date=dep_date_t):
+            if str(cand.get("train_number", "")).strip().upper() == svc_t:
+                return dict(cand)
+        return None
+    if prefix == "BUS":
+        orig_b = normalize_airport_code(parts[1])
+        dest_b = normalize_airport_code(parts[2])
+        dep_date_b = parts[3].split("T", 1)[0]
+        svc_b = ":".join(parts[4:]).strip().upper()
+        for cand in get_buses(dest_b, origin=orig_b, departure_date=dep_date_b):
+            if str(cand.get("bus_number", "")).strip().upper() == svc_b:
+                return dict(cand)
+        return None
+    if prefix != "FLI":
         return None
 
     origin = normalize_airport_code(parts[1])
@@ -1108,12 +1380,17 @@ def get_activities(destination: str) -> list[dict[str, Any]]:
     return _build_activities_for_dest(dest_norm, _display_label(destination, dest_norm), base_paise)
 
 
-def get_trains(destination: str, origin: str | None = None) -> list[dict[str, Any]]:
+def get_trains(
+    destination: str,
+    origin: str | None = None,
+    departure_date: str = "2026-12-13",
+) -> list[dict[str, Any]]:
     """Return raw train options for a destination and optional origin (with deterministic fallback)."""
+    dep_date_clean = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
     dest_norm = _normalize_place(destination)
     orig_norm = _normalize_place(origin) if origin else None
     matches = [
-        dict(item)
+        _apply_transport_departure_date(item, "TRN", "train_number", dep_date_clean)
         for item in CATALOG["TRAIN"]
         if item["destination"] == dest_norm and (orig_norm is None or item["origin"] == orig_norm)
     ]
@@ -1123,17 +1400,24 @@ def get_trains(destination: str, origin: str | None = None) -> list[dict[str, An
     eff_orig = orig_norm or "DEL"
     if eff_orig == dest_norm:
         eff_orig = "BLR" if dest_norm != "BLR" else "DEL"
-    base_paise = _seed_int(f"train:{eff_orig}-{dest_norm}", 100_000, 190_000)
-    base_mins = _seed_int(f"train_dur:{eff_orig}-{dest_norm}", 240, 720)
-    return _build_trains_for_route(eff_orig, dest_norm, base_paise, base_mins)
+    base_paise = _whole_rupee_paise(_seed_int(f"train:{eff_orig}:{dest_norm}", 100_000, 190_000))
+    base_mins = _seed_int(f"train_dur:{eff_orig}:{dest_norm}", 240, 720)
+    return _build_trains_for_route(
+        eff_orig, dest_norm, base_paise, base_mins, departure_date=dep_date_clean
+    )
 
 
-def get_buses(destination: str, origin: str | None = None) -> list[dict[str, Any]]:
+def get_buses(
+    destination: str,
+    origin: str | None = None,
+    departure_date: str = "2026-12-13",
+) -> list[dict[str, Any]]:
     """Return raw bus options for a destination and optional origin (with deterministic fallback)."""
+    dep_date_clean = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
     dest_norm = _normalize_place(destination)
     orig_norm = _normalize_place(origin) if origin else None
     matches = [
-        dict(item)
+        _apply_transport_departure_date(item, "BUS", "bus_number", dep_date_clean)
         for item in CATALOG["BUS"]
         if item["destination"] == dest_norm and (orig_norm is None or item["origin"] == orig_norm)
     ]
@@ -1143,9 +1427,11 @@ def get_buses(destination: str, origin: str | None = None) -> list[dict[str, Any
     eff_orig = orig_norm or "DEL"
     if eff_orig == dest_norm:
         eff_orig = "BLR" if dest_norm != "BLR" else "DEL"
-    base_paise = _seed_int(f"bus:{eff_orig}-{dest_norm}", 80_000, 160_000)
-    base_mins = _seed_int(f"bus_dur:{eff_orig}-{dest_norm}", 300, 840)
-    return _build_buses_for_route(eff_orig, dest_norm, base_paise, base_mins)
+    base_paise = _whole_rupee_paise(_seed_int(f"bus:{eff_orig}:{dest_norm}", 80_000, 160_000))
+    base_mins = _seed_int(f"bus_dur:{eff_orig}:{dest_norm}", 300, 840)
+    return _build_buses_for_route(
+        eff_orig, dest_norm, base_paise, base_mins, departure_date=dep_date_clean
+    )
 
 
 def get_transfers(destination: str) -> list[dict[str, Any]]:
@@ -1155,7 +1441,7 @@ def get_transfers(destination: str) -> list[dict[str, Any]]:
     if matches:
         return matches
 
-    base_paise = _seed_int(f"transfer:{dest_norm}", 65_000, 115_000)
+    base_paise = _whole_rupee_paise(_seed_int(f"transfer:{dest_norm}", 65_000, 115_000))
     return _build_transfers_for_dest(dest_norm, _display_label(destination, dest_norm), base_paise)
 
 
@@ -1167,13 +1453,13 @@ def get_catalog_options(
 ) -> list[dict[str, Any]]:
     """Query raw catalog items by category and route/destination."""
     cat = normalize_category(category)
+    dep_date = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
     if cat == "FLIGHT":
-        dep_date = (departure_date or "2026-12-13").split("T", 1)[0] or "2026-12-13"
         return get_flights(destination, origin=origin, departure_date=dep_date)
     if cat == "TRAIN":
-        return get_trains(destination, origin=origin)
+        return get_trains(destination, origin=origin, departure_date=dep_date)
     if cat == "BUS":
-        return get_buses(destination, origin=origin)
+        return get_buses(destination, origin=origin, departure_date=dep_date)
     if cat == "HOTEL":
         return get_hotels(destination)
     if cat == "ACTIVITY":

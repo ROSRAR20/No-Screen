@@ -10,7 +10,14 @@ from typing import Any, Literal
 import aiosqlite
 from pydantic import BaseModel, Field
 
-from backend.catalog import get_catalog_options, normalize_category
+from backend.catalog import (
+    alternative_modes_for_window,
+    classify_time_window,
+    distance_to_time_window_hours,
+    get_catalog_options,
+    normalize_category,
+    normalize_time_window,
+)
 from backend.db import begin_immediate
 from backend.ledger import _fetch_trip, format_rupees_decimal, get_category_budgets, get_ledger_summary
 
@@ -45,6 +52,7 @@ class RankedOption(BaseModel):
     cancel_fee_bps: int
     tradeoff_vs_cheapest: str
     spoken_summary: str
+    time_window: str | None = None
 
 
 class RuleOfThreeResult(BaseModel):
@@ -52,6 +60,9 @@ class RuleOfThreeResult(BaseModel):
     screened_count: int
     dropped_summary: list[str] = Field(default_factory=list)
     honored_rejection_notes: list[str] = Field(default_factory=list)
+    exact_time_match: bool = True
+    fallback_reason: str | None = None
+    alternative_modes_in_window: list[str] = Field(default_factory=list)
 
 
 def _format_rupees(paise: int) -> str:
@@ -328,16 +339,19 @@ async def search_top_three_options(
     nights: int = 1,
     travelers_count: int = 1,
     prefer_nonstop: bool = False,
+    time_window: str | None = None,
 ) -> RuleOfThreeResult:
-    """Filter catalog options by budget, rejection notes, and overlap, then return Rule-of-Three."""
+    """Filter catalog options by budget, rejection notes, overlap, and time_window, then return Rule-of-Three."""
     cat = normalize_category(category)
+    norm_tw = normalize_time_window(time_window)
     logger.info(
-        "search_top_three_options trip_id=%s category=%r->%s origin=%r destination=%r",
+        "search_top_three_options trip_id=%s category=%r->%s origin=%r destination=%r time_window=%r",
         trip_id,
         category,
         cat,
         origin,
         destination,
+        norm_tw,
     )
     summary = await get_ledger_summary(db, trip_id)
     available_paise = int(summary["available_paise"])
@@ -458,7 +472,7 @@ async def search_top_three_options(
                     f"{overlap_dropped} activities dropped: overlapped existing itinerary"
                 )
 
-    # Step D: Rule-of-Three Archetypes
+    # Step D: Time-Window Matching & Graceful Constraint Relaxation
     if not survivors:
         shortfall: int | None = None
         if budget_dropped_prices and not within_budget:
@@ -469,6 +483,40 @@ async def search_top_three_options(
             dropped_reasons=dropped_summary,
             shortfall_paise=shortfall,
         )
+
+    exact_time_match = True
+    fallback_reason: str | None = None
+    alternative_modes_in_window: list[str] = []
+
+    if cat in ("FLIGHT", "TRAIN", "BUS") and norm_tw is not None:
+        alternative_modes_in_window = alternative_modes_for_window(cat, norm_tw)
+        in_window = [
+            opt
+            for opt in survivors
+            if opt.get("time_window") == norm_tw
+            or classify_time_window(float(opt["departure_hour"])) == norm_tw
+        ]
+        if in_window:
+            survivors = in_window
+        else:
+            exact_time_match = False
+            mode_label = {"FLIGHT": "flight", "TRAIN": "train", "BUS": "bus"}[cat]
+            dep_date_str = dep_date_clean or "the requested date"
+            fallback_reason = (
+                f"No {mode_label} departures in the {norm_tw} window on {dep_date_str}; "
+                f"showing the 3 closest {mode_label} options."
+            )
+            ranked_by_proximity = sorted(
+                survivors,
+                key=lambda o: (
+                    distance_to_time_window_hours(float(o["departure_hour"]), norm_tw),
+                    o["_total_price_paise"],
+                    o["option_id"],
+                ),
+            )
+            survivors = ranked_by_proximity[: min(len(ranked_by_proximity), 6)]
+
+    # Step E: Rule-of-Three Archetypes
 
     min_price = min(o["_total_price_paise"] for o in survivors)
     max_price = max(o["_total_price_paise"] for o in survivors)
@@ -527,6 +575,7 @@ async def search_top_three_options(
             cancel_fee_bps=opt["cancel_fee_bps"],
             tradeoff_vs_cheapest=_build_tradeoff(opt, cheapest_opt, cat),
             spoken_summary=_build_spoken_summary(opt, arch, cat, option_num=idx),
+            time_window=opt.get("time_window"),
         )
         for idx, (arch, opt) in enumerate(picked, start=1)
     ]
@@ -536,4 +585,7 @@ async def search_top_three_options(
         screened_count=screened_count,
         dropped_summary=dropped_summary,
         honored_rejection_notes=honored_notes,
+        exact_time_match=exact_time_match,
+        fallback_reason=fallback_reason,
+        alternative_modes_in_window=alternative_modes_in_window,
     )
