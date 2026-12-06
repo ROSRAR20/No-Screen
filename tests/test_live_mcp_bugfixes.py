@@ -53,7 +53,7 @@ async def test_add_travelers_without_ids_and_caps_populates_group_split_and_rece
             {
                 "name": "Alden",
                 "email": "alden@gmail.com",
-                "max_personal_budget_paise": 2_000_000,
+                "personal_budget_cap_paise": 2_000_000,
             },
             {"name": "Dikshit", "email": "dikshit@gmail.com"},
             {"name": "Vachan"},
@@ -213,7 +213,7 @@ async def test_multi_recipient_send_confirmation_email_delivery_and_fallback(mcp
     assert prep["recipient_emails"] == all_three
 
     # 1. Blocked network -> RENDERED_IN_SESSION listing all 3 intended recipients
-    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+    with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
         with patch("urllib.request.urlopen", side_effect=OSError(101, "Network is unreachable")):
             fallback_res = await send_confirmation_email(
                 ctx,
@@ -232,7 +232,7 @@ async def test_multi_recipient_send_confirmation_email_delivery_and_fallback(mcp
     mock_resp = MagicMock()
     mock_resp.status = 201
     mock_resp.read.return_value = b'{"id": "re_multi_321"}'
-    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+    with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
         with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
             ok_res = await send_confirmation_email(
                 ctx,

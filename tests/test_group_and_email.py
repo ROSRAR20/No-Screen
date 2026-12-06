@@ -181,6 +181,8 @@ async def test_send_confirmation_email_dry_run_and_mcp_tools(db, monkeypatch):
     """Two-step prepare_confirmation_email -> send_confirmation_email persists receipts and enforces token/domain checks."""
     monkeypatch.delenv("GMAIL_ADDRESS", raising=False)
     monkeypatch.delenv("GMAIL_APP_PASSWORD", raising=False)
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
 
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}

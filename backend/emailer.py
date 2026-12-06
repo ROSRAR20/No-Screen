@@ -524,11 +524,7 @@ async def _send_via_brevo_https(
     """Send transactional confirmation email + .ics attachment via Brevo HTTPS REST API."""
     to_list = [str(to_emails).strip()] if isinstance(to_emails, str) else [str(e).strip() for e in to_emails]
     primary_recipient = to_list[0] if to_list else ""
-    api_key = (
-        os.environ["BREVO_API_KEY"].strip()
-        if "BREVO_API_KEY" in os.environ
-        else BREVO_API_KEY.strip()
-    )
+    api_key = os.environ.get("BREVO_API_KEY", "").strip()
     if not api_key:
         return _brevo_fallback_payload(
             to_list,
@@ -930,16 +926,8 @@ async def send_confirmation_email(
             )
         return replay_payload
 
-    brevo_key = (
-        os.environ["BREVO_API_KEY"].strip()
-        if "BREVO_API_KEY" in os.environ
-        else BREVO_API_KEY.strip()
-    )
-    resend_key = (
-        os.environ["RESEND_API_KEY"].strip()
-        if "RESEND_API_KEY" in os.environ
-        else RESEND_API_KEY.strip()
-    )
+    brevo_key = os.environ.get("BREVO_API_KEY", "").strip()
+    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     mock_email_env = os.getenv("HIPB_MOCK_EMAIL", "").strip() == "1"
     use_dry_run = dry_run or (not mock_email_env and not brevo_key and not resend_key)
     api_error_str: str | None = None
@@ -1177,16 +1165,8 @@ async def dispatch_outbox_item(
             "ics_calendar": ics_payload,
         }
 
-    brevo_key = (
-        os.environ["BREVO_API_KEY"].strip()
-        if "BREVO_API_KEY" in os.environ
-        else BREVO_API_KEY.strip()
-    )
-    resend_key = (
-        os.environ["RESEND_API_KEY"].strip()
-        if "RESEND_API_KEY" in os.environ
-        else RESEND_API_KEY.strip()
-    )
+    brevo_key = os.environ.get("BREVO_API_KEY", "").strip()
+    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     mock_email_env = os.getenv("HIPB_MOCK_EMAIL", "").strip() == "1"
     subject = f"Hear It, Pick It, Book It — Trip {trip_id} Booking Confirmation"
     html_body = (

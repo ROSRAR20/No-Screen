@@ -218,7 +218,7 @@ async def test_email_network_unreachable_and_sandbox_rendered_in_session(tmp_pat
         await simulate_payment(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "UPI", "SUCCESS", "pay-net")
         await commit_hold(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "c-net", expected_version=2)
         prep = await mcp_prepare_confirmation_email(ctx, "trip-net", "alden@gmail.com")
-        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+        with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
             with patch(
                 "urllib.request.urlopen",
                 side_effect=OSError(101, "Network is unreachable"),
@@ -341,7 +341,7 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
             )
 
         # 4. Blocked network / HTTP 403 sandbox updates status cleanly without crashing
-        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+        with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
             with patch("urllib.request.urlopen", side_effect=OSError(101, "Network is unreachable")):
                 dispatched = await dispatch_outbox_item(db, "trip-out-a", outbox_id)
         assert dispatched["status"] == "RENDERED_IN_SESSION"
@@ -384,7 +384,7 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
             hdrs=None,  # type: ignore[arg-type]
             fp=io.BytesIO(b"Gateway down"),
         )
-        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+        with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
             with patch("urllib.request.urlopen", side_effect=err_500):
                 failed_res = await dispatch_pending_outbox_for_trip(db, "trip-out-b")
         assert len(failed_res) == 1
@@ -401,7 +401,7 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
             hdrs=None,  # type: ignore[arg-type]
             fp=io.BytesIO(b'{"name":"validation_error","message":"sandbox"}'),
         )
-        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
+        with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
             with patch("urllib.request.urlopen", side_effect=err_403):
                 bg_task = schedule_outbox_dispatch(db, "trip-out-b", outbox_b_id)
                 assert bg_task is not None

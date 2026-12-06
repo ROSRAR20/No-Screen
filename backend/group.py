@@ -112,6 +112,7 @@ async def add_travelers(
             max_cap = None
             for cap_key in (
                 "max_personal_budget_paise",
+                "personal_budget_cap_paise",
                 "cap_paise",
                 "personal_budget_paise",
                 "budget_cap_paise",
