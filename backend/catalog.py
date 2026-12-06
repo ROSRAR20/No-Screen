@@ -380,6 +380,9 @@ def _build_flights_for_route(
                 ("Air India Express", "IX-415", 16.0, base_mins + 10, 0, (base_paise * 98) // 100, 1500, False, ["Late afternoon", "Non-stop"]),
                 ("IndiGo", "6E-812", 18.5, base_mins, 0, (base_paise * 116) // 100, 500, True, ["Evening prime", "Non-stop"]),
                 ("Air India", "AI-944", 21.75, base_mins, 0, (base_paise * 124) // 100, 0, True, ["Late evening", "Zero cancel fee"]),
+                ("IndiGo", "6E-218", 11.0, base_mins, 0, (base_paise * 108) // 100, 1000, False, ["Late morning", "Non-stop"]),
+                ("Akasa Air", "QP-540", 20.75, base_mins, 0, (base_paise * 114) // 100, 500, True, ["Evening value", "Non-stop"]),
+                ("IndiGo", "6E-630", 15.25, base_mins, 0, (base_paise * 110) // 100, 500, False, ["Mid-afternoon", "Non-stop"]),
             ]
         )
     flights: list[dict[str, Any]] = []

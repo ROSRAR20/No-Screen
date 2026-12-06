@@ -244,6 +244,47 @@ def _composite_score(
     return score - penalty
 
 
+def _infer_subday_window_or_hours(
+    start_iso: str,
+    end_iso: str,
+) -> tuple[str | None, tuple[float, float] | None]:
+    """Infer canonical time_window or sub-day (start_hr, end_hr) span from start_iso/end_iso."""
+    if not start_iso or not end_iso:
+        return None, None
+    try:
+        s_dt = datetime.fromisoformat(start_iso)
+        e_dt = datetime.fromisoformat(end_iso)
+    except ValueError:
+        return None, None
+
+    day_diff = (e_dt.date() - s_dt.date()).days
+    s_hr = s_dt.hour + s_dt.minute / 60.0
+    e_hr = e_dt.hour + e_dt.minute / 60.0
+
+    # Full-day or multi-day ranges do not impose a time-of-day filter
+    if day_diff > 1:
+        return None, None
+    if day_diff == 1:
+        # Only treat overnight late_night window (e.g. 22:00..04:59 next day) as sub-day
+        if s_hr >= 22.0 and e_hr <= 5.0:
+            return "late_night", None
+        return None, None
+    if (s_hr == 0.0 and e_hr == 0.0) or (s_hr == 0.0 and e_hr >= 23.0):
+        return None, None
+    if e_hr <= s_hr:
+        return None, None
+
+    if 5.0 <= s_hr < 12.0 and e_hr <= 12.0:
+        return "morning", None
+    if 12.0 <= s_hr < 17.0 and e_hr <= 17.0:
+        return "afternoon", None
+    if 17.0 <= s_hr < 22.0 and e_hr <= 22.0:
+        return "evening", None
+    if s_hr >= 22.0 or e_hr <= 5.0:
+        return "late_night", None
+    return None, (s_hr, e_hr)
+
+
 def _build_tradeoff(
     opt: dict[str, Any],
     cheapest: dict[str, Any],
@@ -488,13 +529,18 @@ async def search_top_three_options(
     fallback_reason: str | None = None
     alternative_modes_in_window: list[str] = []
 
-    if cat in ("FLIGHT", "TRAIN", "BUS") and norm_tw is not None:
-        alternative_modes_in_window = alternative_modes_for_window(cat, norm_tw)
+    subday_range: tuple[float, float] | None = None
+    effective_tw = norm_tw
+    if cat in ("FLIGHT", "TRAIN", "BUS") and effective_tw is None:
+        effective_tw, subday_range = _infer_subday_window_or_hours(start_iso, end_iso)
+
+    if cat in ("FLIGHT", "TRAIN", "BUS") and effective_tw is not None:
+        alternative_modes_in_window = alternative_modes_for_window(cat, effective_tw)
         in_window = [
             opt
             for opt in survivors
-            if opt.get("time_window") == norm_tw
-            or classify_time_window(float(opt["departure_hour"])) == norm_tw
+            if opt.get("time_window") == effective_tw
+            or classify_time_window(float(opt["departure_hour"])) == effective_tw
         ]
         if in_window:
             survivors = in_window
@@ -503,13 +549,40 @@ async def search_top_three_options(
             mode_label = {"FLIGHT": "flight", "TRAIN": "train", "BUS": "bus"}[cat]
             dep_date_str = dep_date_clean or "the requested date"
             fallback_reason = (
-                f"No {mode_label} departures in the {norm_tw} window on {dep_date_str}; "
+                f"No {mode_label} departures in the {effective_tw} window on {dep_date_str}; "
                 f"showing the 3 closest {mode_label} options."
             )
             ranked_by_proximity = sorted(
                 survivors,
                 key=lambda o: (
-                    distance_to_time_window_hours(float(o["departure_hour"]), norm_tw),
+                    distance_to_time_window_hours(float(o["departure_hour"]), effective_tw),
+                    o["_total_price_paise"],
+                    o["option_id"],
+                ),
+            )
+            survivors = ranked_by_proximity[: min(len(ranked_by_proximity), 6)]
+    elif cat in ("FLIGHT", "TRAIN", "BUS") and subday_range is not None:
+        s_hr, e_hr = subday_range
+        in_range = [
+            opt
+            for opt in survivors
+            if s_hr <= float(opt["departure_hour"]) <= e_hr
+        ]
+        if in_range:
+            survivors = in_range
+        else:
+            exact_time_match = False
+            mode_label = {"FLIGHT": "flight", "TRAIN": "train", "BUS": "bus"}[cat]
+            dep_date_str = dep_date_clean or "the requested date"
+            fallback_reason = (
+                f"No {mode_label} departures in the requested time span on {dep_date_str}; "
+                f"showing the 3 closest {mode_label} options."
+            )
+            mid_hr = (s_hr + e_hr) / 2.0
+            ranked_by_proximity = sorted(
+                survivors,
+                key=lambda o: (
+                    abs(float(o["departure_hour"]) - mid_hr),
                     o["_total_price_paise"],
                     o["option_id"],
                 ),

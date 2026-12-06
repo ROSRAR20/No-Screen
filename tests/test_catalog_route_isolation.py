@@ -681,3 +681,58 @@ async def test_hero_iata_codes_and_unlisted_city_pair_deterministic(db):
     for a in activities["options"]:
         assert type(a["total_price_paise"]) is int
         assert a["total_price_paise"] % 100 == 0
+
+
+@pytest.mark.asyncio
+async def test_blr_goa_dec12_evening_returns_exact_evening_flights(db):
+    """Regression test: BLR -> Goa/GOI/GOX on 2026-12-12 evening returns exact 17:00-21:59 flights, never morning 6E-101/IX-204."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from backend.mcp_server import (
+        AppContext,
+        create_trip as mcp_create_trip,
+        search_top_three_options as mcp_search_top_three_options,
+    )
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-blr-goa-dec12-eve", "Goa", 20_000_000, "init-dec12-eve")
+
+    # 1. Explicit time_window="evening" across Goa, GOI, and GOX
+    for dest in ("Goa", "GOI", "GOX"):
+        res = await mcp_search_top_three_options(
+            ctx,
+            trip_id="trip-blr-goa-dec12-eve",
+            category="FLIGHT",
+            destination=dest,
+            origin="BLR",
+            start_iso="2026-12-12T00:00:00+05:30",
+            end_iso="2026-12-12T23:59:00+05:30",
+            time_window="evening",
+        )
+        assert res["exact_time_match"] is True
+        assert res["fallback_reason"] is None
+        assert len(res["options"]) == 3
+        for opt in res["options"]:
+            assert opt["time_window"] == "evening"
+            dep_hh = datetime.strptime(opt["departure_time"], "%I:%M %p").hour
+            assert 17 <= dep_hh <= 21
+            assert opt["origin_airport_code"] == "BLR"
+            assert ":2026-12-12:" in opt["item_id"]
+
+    # 2. Sub-day start_iso/end_iso (17:00..21:59) even WITHOUT explicit time_window param
+    subday_res = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-blr-goa-dec12-eve",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-12T17:00:00+05:30",
+        end_iso="2026-12-12T21:59:00+05:30",
+    )
+    assert subday_res["exact_time_match"] is True
+    assert subday_res["fallback_reason"] is None
+    assert len(subday_res["options"]) == 3
+    for opt in subday_res["options"]:
+        dep_hh = datetime.strptime(opt["departure_time"], "%I:%M %p").hour
+        assert 17 <= dep_hh <= 21
+        assert opt["option_id"].endswith(("AI-840", "6E-745", "6E-990", "6E-812", "AI-944", "QP-540"))
