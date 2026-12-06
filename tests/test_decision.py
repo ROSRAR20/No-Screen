@@ -16,7 +16,14 @@ from backend.decision import (
     search_top_three_options,
 )
 from backend.group import add_travelers
-from backend.ledger import commit_hold, create_trip, hold_item, set_category_budgets, simulate_payment
+from backend.ledger import (
+    commit_hold,
+    create_trip,
+    hold_item,
+    initiate_payment,
+    set_category_budgets,
+    submit_oob_payment,
+)
 
 
 @pytest_asyncio.fixture
@@ -215,7 +222,8 @@ async def test_activity_time_overlap_filter(db):
         idempotency_key="hold-act-1",
         expected_version=1,
     )
-    await simulate_payment(db, "trip-act", "booked-act-1", "UPI", "SUCCESS", "pay-act-1")
+    pay_act = await initiate_payment(db, "trip-act", "booked-act-1", idempotency_key="pay-act-1")
+    await submit_oob_payment(db, pay_act["payment_intent_id"], pin="1234", payment_method="UPI")
     await commit_hold(
         db,
         trip_id="trip-act",
@@ -356,7 +364,8 @@ async def test_multimodal_train_bus_transfer_and_locality_filtering(db):
         idempotency_key="hold-trf-1",
         expected_version=1,
     )
-    await simulate_payment(db, "trip-multi", "trf-item-1", "UPI", "SUCCESS", "pay-trf-1")
+    pay_trf = await initiate_payment(db, "trip-multi", "trf-item-1", idempotency_key="pay-trf-1")
+    await submit_oob_payment(db, pay_trf["payment_intent_id"], pin="1234", payment_method="UPI")
     committed_trf = await commit_hold(db, "trip-multi", "trf-item-1", "commit-trf-1", expected_version=2)
     assert committed_trf["item"]["category"] == "TRANSFER"
 

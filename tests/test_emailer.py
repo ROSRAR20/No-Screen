@@ -143,7 +143,7 @@ async def test_email_network_unreachable_and_sandbox_rendered_in_session(tmp_pat
     """OSError(101, Network is unreachable) and HTTP 403 sandbox errors return RENDERED_IN_SESSION."""
     from types import SimpleNamespace
     from backend.db import init_db
-    from backend.ledger import commit_hold, create_trip, hold_item, simulate_payment
+    from backend.ledger import commit_hold, create_trip, hold_item, initiate_payment, submit_oob_payment
     from backend.mcp_server import (
         AppContext,
         prepare_confirmation_email as mcp_prepare_confirmation_email,
@@ -215,7 +215,8 @@ async def test_email_network_unreachable_and_sandbox_rendered_in_session(tmp_pat
             idempotency_key="h-net",
             expected_version=1,
         )
-        await simulate_payment(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "UPI", "SUCCESS", "pay-net")
+        pay_net = await initiate_payment(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", idempotency_key="pay-net")
+        await submit_oob_payment(db, pay_net["payment_intent_id"], pin="1234", payment_method="UPI")
         await commit_hold(db, "trip-net", "FLI:BLR:GOI:2026-12-13:6E-735", "c-net", expected_version=2)
         prep = await mcp_prepare_confirmation_email(ctx, "trip-net", "alden@gmail.com")
         with patch.dict(os.environ, {"BREVO_API_KEY": "", "RESEND_API_KEY": "re_test_12345", "HIPB_MOCK_EMAIL": "0"}):
@@ -257,7 +258,8 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
         create_trip,
         enqueue_receipt_outbox,
         hold_item,
-        simulate_payment,
+        initiate_payment,
+        submit_oob_payment,
     )
     from backend.mcp_server import AppContext, commit_hold as mcp_commit_hold
 
@@ -281,7 +283,8 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
             idempotency_key="hold-out-a1",
             expected_version=1,
         )
-        await simulate_payment(db, "trip-out-a", "bk-out-a1", "UPI", "SUCCESS", "pay-out-a1")
+        pay_out_a1 = await initiate_payment(db, "trip-out-a", "bk-out-a1", idempotency_key="pay-out-a1")
+        await submit_oob_payment(db, pay_out_a1["payment_intent_id"], pin="1234", payment_method="UPI")
 
         # 1. commit_hold atomically inserts receipt_outbox scoped to trip_id & booking_id
         committed = await mcp_commit_hold(
@@ -365,7 +368,8 @@ async def test_commit_hold_enqueues_idempotent_receipt_outbox_and_dispatches_saf
             idempotency_key="hold-out-b1",
             expected_version=1,
         )
-        await simulate_payment(db, "trip-out-b", "bk-out-b1", "CARD", "SUCCESS", "pay-out-b1")
+        pay_out_b1 = await initiate_payment(db, "trip-out-b", "bk-out-b1", idempotency_key="pay-out-b1")
+        await submit_oob_payment(db, pay_out_b1["payment_intent_id"], pin="1234", payment_method="CARD")
         committed_b = await commit_hold(
             db,
             trip_id="trip-out-b",
@@ -421,7 +425,7 @@ async def test_brevo_api_multi_recipient_success(tmp_path):
     from types import SimpleNamespace
     from backend.db import init_db
     from backend.emailer import get_trip_receipt_outbox
-    from backend.ledger import create_trip, hold_item, simulate_payment
+    from backend.ledger import create_trip, hold_item, initiate_payment, submit_oob_payment
     from backend.mcp_server import (
         AppContext,
         commit_hold as mcp_commit_hold,
@@ -448,7 +452,8 @@ async def test_brevo_api_multi_recipient_success(tmp_path):
             idempotency_key="hold-brevo-1",
             expected_version=1,
         )
-        await simulate_payment(db, trip_id, "flt-brevo-1", "UPI", "SUCCESS", "pay-brevo-1")
+        pay_brevo = await initiate_payment(db, trip_id, "flt-brevo-1", idempotency_key="pay-brevo-1")
+        await submit_oob_payment(db, pay_brevo["payment_intent_id"], pin="1234", payment_method="UPI")
         committed = await mcp_commit_hold(
             ctx,
             trip_id=trip_id,
@@ -527,7 +532,7 @@ async def test_brevo_api_error_falls_back_to_in_session_and_redacts_key(tmp_path
     from types import SimpleNamespace
     from backend.db import init_db
     from backend.emailer import dispatch_outbox_item, get_trip_receipt_outbox
-    from backend.ledger import create_trip, hold_item, simulate_payment
+    from backend.ledger import create_trip, hold_item, initiate_payment, submit_oob_payment
     from backend.mcp_server import (
         AppContext,
         commit_hold as mcp_commit_hold,
@@ -553,7 +558,8 @@ async def test_brevo_api_error_falls_back_to_in_session_and_redacts_key(tmp_path
             idempotency_key="hold-brevo-err",
             expected_version=1,
         )
-        await simulate_payment(db, trip_id, "htl-brevo-err", "CARD", "SUCCESS", "pay-brevo-err")
+        pay_brevo_err = await initiate_payment(db, trip_id, "htl-brevo-err", idempotency_key="pay-brevo-err")
+        await submit_oob_payment(db, pay_brevo_err["payment_intent_id"], pin="1234", payment_method="CARD")
         committed = await mcp_commit_hold(
             ctx,
             trip_id=trip_id,
@@ -621,7 +627,8 @@ async def test_brevo_api_error_falls_back_to_in_session_and_redacts_key(tmp_path
             idempotency_key="hold-brevo-to",
             expected_version=3,
         )
-        await simulate_payment(db, trip_id, "act-brevo-to", "UPI", "SUCCESS", "pay-brevo-to")
+        pay_brevo_to = await initiate_payment(db, trip_id, "act-brevo-to", idempotency_key="pay-brevo-to")
+        await submit_oob_payment(db, pay_brevo_to["payment_intent_id"], pin="1234", payment_method="UPI")
         committed_to = await mcp_commit_hold(
             ctx,
             trip_id=trip_id,

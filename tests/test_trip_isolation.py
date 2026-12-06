@@ -10,6 +10,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from backend.db import init_db
+from backend.ledger import submit_oob_payment
 from backend.mcp_server import (
     AppContext,
     add_travelers,
@@ -20,6 +21,7 @@ from backend.mcp_server import (
     create_trip,
     get_itinerary_and_ledger,
     hold_option,
+    initiate_payment,
     prepare_confirmation_email,
     preview_itinerary_change,
     record_rejection_note,
@@ -27,7 +29,6 @@ from backend.mcp_server import (
     send_confirmation_email,
     set_category_budgets,
     set_item_participants,
-    simulate_payment,
 )
 
 
@@ -138,8 +139,9 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
         assert "not found for trip trip-beta" in str(exc_cancel_held.value)
         assert "trip-alpha" not in str(exc_cancel_held.value)
 
-        # Confirm both holds on their respective owning trips
-        await simulate_payment(ctx, "trip-alpha", hold_a_id, "UPI", "SUCCESS", "k-pay-alpha-1")
+        # Confirm both holds on their respective owning trips via OOB payment
+        pay_a = await initiate_payment(ctx, "trip-alpha", hold_a_id, idempotency_key="k-pay-alpha-1")
+        await submit_oob_payment(db, pay_a["payment_intent_id"], pin="1234", payment_method="UPI")
         conf_a = await commit_hold(
             ctx,
             trip_id="trip-alpha",
@@ -147,7 +149,8 @@ async def test_cross_trip_hold_commit_release_and_data_isolation(tmp_path):
             idempotency_key="k-commit-alpha-1",
             expected_version=2,
         )
-        await simulate_payment(ctx, "trip-beta", "hold-beta-1", "UPI", "SUCCESS", "k-pay-beta-1")
+        pay_b = await initiate_payment(ctx, "trip-beta", "hold-beta-1", idempotency_key="k-pay-beta-1")
+        await submit_oob_payment(db, pay_b["payment_intent_id"], pin="1234", payment_method="UPI")
         conf_b = await commit_hold(
             ctx,
             trip_id="trip-beta",

@@ -10,6 +10,7 @@ import pytest_asyncio
 
 from backend.catalog import get_flights
 from backend.db import init_db
+from backend.ledger import submit_oob_payment
 from backend.mcp_server import (
     AppContext,
     add_travelers as mcp_add_travelers,
@@ -20,12 +21,12 @@ from backend.mcp_server import (
     create_trip as mcp_create_trip,
     get_itinerary_and_ledger as mcp_get_itinerary_and_ledger,
     hold_option as mcp_hold_option,
+    initiate_payment as mcp_initiate_payment,
     preview_itinerary_change as mcp_preview_itinerary_change,
     record_rejection_note as mcp_record_rejection_note,
     reset_demo_data as mcp_reset_demo_data,
     search_top_three_options as mcp_search_top_three_options,
     set_item_participants as mcp_set_item_participants,
-    simulate_payment as mcp_simulate_payment,
 )
 
 
@@ -128,7 +129,8 @@ async def test_judge_full_e2e_simulation(db):
         expected_version=1,
     )
     assert flt_hold["itinerary_version"] == 2
-    await mcp_simulate_payment(ctx, "trip-judge-goa", "judge-flt-1", "UPI", "SUCCESS", "judge-pay-flt")
+    pay_flt = await mcp_initiate_payment(ctx, "trip-judge-goa", "judge-flt-1", idempotency_key="judge-pay-flt")
+    await submit_oob_payment(db, pay_flt["payment_intent_id"], pin="1234", payment_method="UPI")
     flt_commit = await mcp_commit_hold(
         ctx,
         trip_id="trip-judge-goa",
@@ -156,7 +158,8 @@ async def test_judge_full_e2e_simulation(db):
     )
     assert htl_hold["item"]["start_iso"] == "2026-12-10T14:00:00+05:30"
     assert htl_hold["item"]["end_iso"] == "2026-12-12T11:00:00+05:30"
-    await mcp_simulate_payment(ctx, "trip-judge-goa", "judge-htl-1", "CARD", "SUCCESS", "judge-pay-htl")
+    pay_htl = await mcp_initiate_payment(ctx, "trip-judge-goa", "judge-htl-1", idempotency_key="judge-pay-htl")
+    await submit_oob_payment(db, pay_htl["payment_intent_id"], pin="1234", payment_method="CARD")
     htl_commit = await mcp_commit_hold(
         ctx,
         trip_id="trip-judge-goa",
@@ -182,7 +185,8 @@ async def test_judge_full_e2e_simulation(db):
         expected_version=5,
     )
     assert act_hold["itinerary_version"] == 6
-    await mcp_simulate_payment(ctx, "trip-judge-goa", "judge-act-1", "NETBANKING", "SUCCESS", "judge-pay-act")
+    pay_act = await mcp_initiate_payment(ctx, "trip-judge-goa", "judge-act-1", idempotency_key="judge-pay-act")
+    await submit_oob_payment(db, pay_act["payment_intent_id"], pin="1234", payment_method="NETBANKING")
     act_commit = await mcp_commit_hold(
         ctx,
         trip_id="trip-judge-goa",

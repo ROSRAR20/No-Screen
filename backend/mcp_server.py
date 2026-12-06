@@ -71,7 +71,6 @@ from backend.ledger import (
     initiate_payment as _initiate_payment,
     reject_government_id_fields as _reject_government_id_fields,
     set_category_budgets as _set_category_budgets,
-    simulate_payment as _simulate_payment,
     submit_oob_payment as _submit_oob_payment,
     verify_trip_code as _verify_trip_code,
 )
@@ -651,39 +650,6 @@ async def check_payment_status(
         openWorldHint=False,
     )
 )
-async def simulate_payment(
-    ctx: Context,
-    trip_id: Annotated[str, Field(description="Existing trip_id.")],
-    hold_id: Annotated[str, Field(description="Active HELD item_id / hold_id returned by hold_option.")],
-    payment_method: Annotated[str, Field(description="Payment method: UPI, CARD, or NETBANKING.")] = "UPI",
-    scenario: Annotated[str, Field(description="Simulated gateway outcome: SUCCESS, DECLINED_INSUFFICIENT_FUNDS, or TIMEOUT.")] = "SUCCESS",
-    idempotency_key: Annotated[str | None, Field(description="Optional unique deterministic key to avoid duplicate payment records on retries.")] = None,
-    verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
-) -> dict[str, Any]:
-    """Authorize an integer-paise simulated payment for an active hold before commit_hold."""
-    try:
-        res = await _simulate_payment(
-            _get_db(ctx),
-            trip_id=trip_id,
-            hold_id=hold_id,
-            payment_method=payment_method,
-            scenario=scenario,
-            idempotency_key=idempotency_key,
-            verification_code=verification_code,
-        )
-        return _sanitize_rupee_fields(res)
-    except Exception as exc:
-        _raise_tool_error(exc)
-
-
-@mcp.tool(
-    annotations=ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    )
-)
 async def commit_hold(
     ctx: Context,
     trip_id: Annotated[str, Field(description="Existing trip_id.")],
@@ -695,7 +661,7 @@ async def commit_hold(
 ) -> dict[str, Any]:
     """Finalize a HELD item into a CONFIRMED booking (Step 2 of two-step booking) and mint a unique PNR.
 
-    Requires a prior SUCCEEDED payment via simulate_payment; releases the hold, debits the ledger, enqueues receipt_outbox atomically, increments itinerary_version, and returns the verified item (with PNR), receipt payload, and updated ledger summary.
+    Requires a prior SUCCEEDED Out-of-Band payment completed by the user via payment_url / QR code (verified via check_payment_status); releases the hold, debits the ledger, enqueues receipt_outbox atomically, increments itinerary_version, and returns the verified item (with PNR), receipt payload, and updated ledger summary.
     """
     try:
         db = _get_db(ctx)

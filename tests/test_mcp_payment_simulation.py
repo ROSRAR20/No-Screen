@@ -20,7 +20,6 @@ from backend.mcp_server import (
     hold_option,
     initiate_payment,
     mcp,
-    simulate_payment,
 )
 
 
@@ -39,7 +38,9 @@ async def mcp_ctx(tmp_path: Path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_successful_payment_enables_commit_hold(mcp_ctx):
-    """Verify hold_option -> simulate_payment(SUCCESS) -> commit_hold succeeds and generates a PNR."""
+    """Verify hold_option -> initiate_payment -> OOB POST submit(1234) -> commit_hold succeeds and generates a PNR."""
+    from starlette.testclient import TestClient
+
     ctx, db = mcp_ctx
     await create_trip(ctx, "trip-pay-ok", "Goa", 5_000_000, "init-pay-ok")
 
@@ -59,19 +60,24 @@ async def test_successful_payment_enables_commit_hold(mcp_ctx):
     )
     assert hold["item"]["status"] == "HELD"
 
-    payment = await simulate_payment(
+    payment = await initiate_payment(
         ctx,
         trip_id="trip-pay-ok",
         hold_id=hold["hold_id"],
-        payment_method="UPI",
-        scenario="SUCCESS",
         idempotency_key="pay-ok-key-1",
     )
     assert payment["success"] is True
-    assert payment["status"] == "SUCCEEDED"
+    assert payment["status"] == "AWAITING_PAYMENT"
     assert payment["payment_id"].startswith("PAY-")
     assert type(payment["amount_paise"]) is int
     assert payment["amount_paise"] == 1_200_000
+
+    client = TestClient(create_http_app())
+    resp = client.post(
+        f"/pay/{payment['payment_intent_id']}/submit",
+        data={"payment_method": "UPI", "pin": "1234"},
+    )
+    assert resp.status_code == 200
 
     committed = await commit_hold(
         ctx,
@@ -98,7 +104,7 @@ async def test_successful_payment_enables_commit_hold(mcp_ctx):
 
 @pytest.mark.asyncio
 async def test_commit_hold_fails_without_prior_payment(mcp_ctx):
-    """Verify calling commit_hold directly after hold_option without payment returns PAYMENT_NOT_AUTHORIZED."""
+    """Verify commit_hold rejects missing OR AWAITING_PAYMENT holds with exact PAYMENT_NOT_AUTHORIZED error."""
     ctx, _ = mcp_ctx
     await create_trip(ctx, "trip-no-pay", "Goa", 4_000_000, "init-no-pay")
 
@@ -117,6 +123,11 @@ async def test_commit_hold_fails_without_prior_payment(mcp_ctx):
         expected_version=1,
     )
 
+    expected_err = {
+        "success": False,
+        "error": "PAYMENT_NOT_AUTHORIZED",
+        "message": "User must complete payment via the payment_url / QR code first.",
+    }
     res = await commit_hold(
         ctx,
         trip_id="trip-no-pay",
@@ -124,9 +135,19 @@ async def test_commit_hold_fails_without_prior_payment(mcp_ctx):
         idempotency_key="commit-no-pay",
         expected_version=2,
     )
-    assert res["success"] is False
-    assert res["error"] == "PAYMENT_NOT_AUTHORIZED"
-    assert "authorized payment" in res["message"]
+    assert res == expected_err
+
+    # Also rejected while payment exists in AWAITING_PAYMENT
+    intent = await initiate_payment(ctx, trip_id="trip-no-pay", hold_id=hold["hold_id"])
+    assert intent["status"] == "AWAITING_PAYMENT"
+    res_awaiting = await commit_hold(
+        ctx,
+        trip_id="trip-no-pay",
+        item_id=hold["hold_id"],
+        idempotency_key="commit-awaiting-pay",
+        expected_version=2,
+    )
+    assert res_awaiting == expected_err
 
     state = await get_itinerary_and_ledger(ctx, "trip-no-pay")
     assert state["items"][0]["status"] == "HELD"
@@ -138,15 +159,15 @@ async def test_commit_hold_fails_without_prior_payment(mcp_ctx):
 
 @pytest.mark.asyncio
 async def test_declined_payment_leaves_hold_uncommitted(mcp_ctx):
-    """Verify DECLINED_INSUFFICIENT_FUNDS (and TIMEOUT / TRIP_NOT_FOUND) leave the hold intact."""
+    """Verify OOB declined PIN (and TRIP_NOT_FOUND) leave the hold intact."""
+    from starlette.testclient import TestClient
+
     ctx, _ = mcp_ctx
 
-    missing_trip = await simulate_payment(
+    missing_trip = await initiate_payment(
         ctx,
         trip_id="trip-does-not-exist",
         hold_id="hold-x",
-        payment_method="UPI",
-        scenario="SUCCESS",
     )
     assert missing_trip["success"] is False
     assert missing_trip["error"] == "TRIP_NOT_FOUND"
@@ -167,32 +188,24 @@ async def test_declined_payment_leaves_hold_uncommitted(mcp_ctx):
         expected_version=1,
     )
 
-    declined = await simulate_payment(
+    intent = await initiate_payment(
         ctx,
         trip_id="trip-declined",
         hold_id=hold["hold_id"],
-        payment_method="CARD",
-        scenario="DECLINED_INSUFFICIENT_FUNDS",
         idempotency_key="pay-declined-1",
     )
-    assert declined["success"] is False
-    assert declined["status"] == "DECLINED"
-    assert declined["error"] == "DECLINED_INSUFFICIENT_FUNDS"
-    assert declined["amount_paise"] == 800_000
+    assert intent["status"] == "AWAITING_PAYMENT"
 
-    timed_out = await simulate_payment(
-        ctx,
-        trip_id="trip-declined",
-        hold_id=hold["hold_id"],
-        payment_method="NETBANKING",
-        scenario="TIMEOUT",
-        idempotency_key="pay-timeout-1",
+    client = TestClient(create_http_app())
+    client.post(
+        f"/pay/{intent['payment_intent_id']}/submit",
+        data={"payment_method": "CARD", "pin": "0000"},
     )
-    assert timed_out["success"] is False
-    assert timed_out["status"] == "FAILED"
-    assert timed_out["error"] == "PAYMENT_TIMEOUT"
+    checked = await check_payment_status(ctx, "trip-declined", intent["payment_intent_id"])
+    assert checked["status"] == "DECLINED"
+    assert checked["amount_paise"] == 800_000
 
-    # commit_hold still returns PAYMENT_NOT_AUTHORIZED because neither attempt succeeded
+    # commit_hold still returns PAYMENT_NOT_AUTHORIZED because payment was declined
     blocked = await commit_hold(
         ctx,
         trip_id="trip-declined",
@@ -200,8 +213,11 @@ async def test_declined_payment_leaves_hold_uncommitted(mcp_ctx):
         idempotency_key="commit-after-decline",
         expected_version=2,
     )
-    assert blocked["success"] is False
-    assert blocked["error"] == "PAYMENT_NOT_AUTHORIZED"
+    assert blocked == {
+        "success": False,
+        "error": "PAYMENT_NOT_AUTHORIZED",
+        "message": "User must complete payment via the payment_url / QR code first.",
+    }
 
     state = await get_itinerary_and_ledger(ctx, "trip-declined")
     assert state["items"][0]["status"] == "HELD"
@@ -211,7 +227,7 @@ async def test_declined_payment_leaves_hold_uncommitted(mcp_ctx):
 
 @pytest.mark.asyncio
 async def test_payment_idempotency_key(mcp_ctx):
-    """Verify calling simulate_payment twice with identical idempotency_key returns cached record with no duplicate rows."""
+    """Verify calling initiate_payment twice with identical idempotency_key returns cached record with no duplicate rows."""
     ctx, db = mcp_ctx
     await create_trip(ctx, "trip-idem-pay", "Kochi", 4_000_000, "init-idem-pay")
     await hold_option(
@@ -229,26 +245,22 @@ async def test_payment_idempotency_key(mcp_ctx):
         expected_version=1,
     )
 
-    first = await simulate_payment(
+    first = await initiate_payment(
         ctx,
         trip_id="trip-idem-pay",
         hold_id="hold-idem-1",
-        payment_method="UPI",
-        scenario="SUCCESS",
         idempotency_key="pay-idem-unique-1",
     )
-    second = await simulate_payment(
+    second = await initiate_payment(
         ctx,
         trip_id="trip-idem-pay",
         hold_id="hold-idem-1",
-        payment_method="CARD",
-        scenario="DECLINED_INSUFFICIENT_FUNDS",
         idempotency_key="pay-idem-unique-1",
     )
     assert first["success"] is True
     assert second["idempotent_replay"] is True
-    assert second["payment_id"] == first["payment_id"]
-    assert second["status"] == "SUCCEEDED"
+    assert second["payment_intent_id"] == first["payment_intent_id"]
+    assert second["status"] == "AWAITING_PAYMENT"
     assert second["amount_paise"] == first["amount_paise"] == 600_000
 
     async with db.execute(
@@ -260,7 +272,7 @@ async def test_payment_idempotency_key(mcp_ctx):
 
 @pytest.mark.asyncio
 async def test_cross_trip_payment_rejected(mcp_ctx):
-    """Verify Trip B cannot authorize payment for a hold belonging to Trip A."""
+    """Verify Trip B cannot initiate payment for a hold belonging to Trip A."""
     ctx, db = mcp_ctx
     await create_trip(ctx, "trip-pay-a", "Goa", 5_000_000, "init-pay-a")
     await create_trip(ctx, "trip-pay-b", "Jaipur", 5_000_000, "init-pay-b")
@@ -280,12 +292,10 @@ async def test_cross_trip_payment_rejected(mcp_ctx):
         expected_version=1,
     )
 
-    cross = await simulate_payment(
+    cross = await initiate_payment(
         ctx,
         trip_id="trip-pay-b",
         hold_id=hold_a["hold_id"],
-        payment_method="UPI",
-        scenario="SUCCESS",
         idempotency_key="pay-cross-b",
     )
     assert cross["success"] is False
@@ -326,12 +336,10 @@ async def test_cross_trip_payment_rejected(mcp_ctx):
         idempotency_key="hold-over-cap-key",
         expected_version=1,
     )
-    cap_res = await simulate_payment(
+    cap_res = await initiate_payment(
         ctx,
         trip_id="trip-cap-pay",
         hold_id="hold-over-cap",
-        payment_method="UPI",
-        scenario="SUCCESS",
     )
     assert cap_res["success"] is False
     assert cap_res["error"] == "PERSONAL_CAP_EXCEEDED"
@@ -481,6 +489,12 @@ async def test_oob_payment_isolation_404_and_no_pin_in_mcp_schema(mcp_ctx):
 
     ctx, _ = mcp_ctx
     tools = await mcp.list_tools()
+    tool_names = {t.name for t in tools}
+    assert "simulate_payment" not in tool_names
+    assert "initiate_payment" in tool_names
+    assert "check_payment_status" in tool_names
+    by_name = {t.name: t for t in tools}
+    assert by_name["check_payment_status"].annotations.read_only_hint is True
     for tool in tools:
         props = (tool.input_schema or {}).get("properties") or {}
         for param_name in props:

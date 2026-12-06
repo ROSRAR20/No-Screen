@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from backend.catalog import get_flights, normalize_airport_code
 from backend.db import init_db
+from backend.ledger import submit_oob_payment
 from backend.mcp_server import (
     AppContext,
     add_travelers,
@@ -21,11 +22,11 @@ from backend.mcp_server import (
     compute_group_split,
     create_trip,
     hold_option,
+    initiate_payment,
     prepare_confirmation_email,
     record_rejection_note,
     search_top_three_options,
     send_confirmation_email,
-    simulate_payment,
 )
 
 
@@ -43,7 +44,7 @@ async def mcp_ctx(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_add_travelers_without_ids_and_caps_populates_group_split_and_receipt(mcp_ctx):
     """add_travelers handles omitted traveler_id/email and populates compute_group_split & receipt text."""
-    ctx, _ = mcp_ctx
+    ctx, db = mcp_ctx
     await create_trip(ctx, "trip-cjb-group", "Coimbatore", 8_000_000, "init-cjb-grp")
 
     added = await add_travelers(
@@ -79,7 +80,8 @@ async def test_add_travelers_without_ids_and_caps_populates_group_split_and_rece
         idempotency_key="hold-cjb-htl-1",
         expected_version=1,
     )
-    await simulate_payment(ctx, "trip-cjb-group", hold["hold_id"], "UPI", "SUCCESS", "pay-cjb-htl-1")
+    pay_cjb = await initiate_payment(ctx, "trip-cjb-group", hold["hold_id"], idempotency_key="pay-cjb-htl-1")
+    await submit_oob_payment(db, pay_cjb["payment_intent_id"], pin="1234", payment_method="UPI")
     await commit_hold(ctx, "trip-cjb-group", hold["hold_id"], "commit-cjb-htl-1", expected_version=2)
 
     split = await compute_group_split(
@@ -178,7 +180,7 @@ async def test_coimbatore_cjb_dec14_dates_evening_slot_and_hotel_pricing_basis(m
 @pytest.mark.asyncio
 async def test_multi_recipient_send_confirmation_email_delivery_and_fallback(mcp_ctx):
     """send_confirmation_email supports 3 recipients in both DELIVERED and RENDERED_IN_SESSION fallback."""
-    ctx, _ = mcp_ctx
+    ctx, db = mcp_ctx
     await create_trip(ctx, "trip-multi-rcpt", "Coimbatore", 4_000_000, "init-multi-rcpt")
     await add_travelers(
         ctx,
@@ -203,7 +205,8 @@ async def test_multi_recipient_send_confirmation_email_delivery_and_fallback(mcp
         idempotency_key="hold-multi-rcpt",
         expected_version=1,
     )
-    await simulate_payment(ctx, "trip-multi-rcpt", hold["hold_id"], "UPI", "SUCCESS", "pay-multi-rcpt")
+    pay_rcpt = await initiate_payment(ctx, "trip-multi-rcpt", hold["hold_id"], idempotency_key="pay-multi-rcpt")
+    await submit_oob_payment(db, pay_rcpt["payment_intent_id"], pin="1234", payment_method="UPI")
     await commit_hold(ctx, "trip-multi-rcpt", hold["hold_id"], "commit-multi-rcpt", expected_version=2)
 
     all_three = ["alden@gmail.com", "dikshit@gmail.com", "vachan@gmail.com"]

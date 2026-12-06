@@ -19,7 +19,6 @@ from backend.db import begin_immediate
 
 VALID_BUDGET_CATEGORIES = ("FLIGHT", "TRAIN", "BUS", "HOTEL", "ACTIVITY", "TRANSFER")
 VALID_PAYMENT_METHODS = ("UPI", "CARD", "NETBANKING")
-VALID_PAYMENT_SCENARIOS = ("SUCCESS", "DECLINED_INSUFFICIENT_FUNDS", "TIMEOUT")
 
 
 def format_rupees_decimal(paise: int) -> str:
@@ -879,11 +878,7 @@ async def commit_hold(
                         payment_required_result = {
                             "success": False,
                             "error": "PAYMENT_NOT_AUTHORIZED",
-                            "message": (
-                                "Cannot commit booking without an authorized payment. "
-                                "Call initiate_payment, complete payment on the checkout page, "
-                                "and verify with check_payment_status before commit_hold."
-                            ),
+                            "message": "User must complete payment via the payment_url / QR code first.",
                         }
                     else:
                         pnr = _mint_pnr(trip_id, item_id, item["category"])
@@ -1198,175 +1193,6 @@ async def _validate_hold_for_payment(
             )
 
     return None, amount_paise, item_row
-
-
-async def simulate_payment(
-    db: aiosqlite.Connection,
-    trip_id: str,
-    hold_id: str,
-    payment_method: str = "UPI",
-    scenario: str = "SUCCESS",
-    idempotency_key: str | None = None,
-    verification_code: str | None = None,
-) -> dict[str, Any]:
-    """Simulate an integer-paise payment authorization for an active trip hold inside BEGIN IMMEDIATE."""
-    if not isinstance(trip_id, str) or not trip_id.strip():
-        return {"success": False, "error": "TRIP_NOT_FOUND", "message": "trip_id must be non-empty."}
-
-    if idempotency_key is not None and (
-        not isinstance(idempotency_key, str) or not idempotency_key.strip()
-    ):
-        raise LedgerError("idempotency_key must be a non-empty string when provided")
-
-    clean_key = idempotency_key.strip() if idempotency_key is not None else None
-    method_norm = str(payment_method).strip().upper()
-    scenario_norm = str(scenario).strip().upper()
-    now_iso = _utc_now().isoformat()
-
-    async with begin_immediate(db):
-        async with db.execute(
-            "SELECT trip_id, destination, budget_paise FROM trips WHERE trip_id = ?",
-            (trip_id,),
-        ) as cur:
-            trip_row = await cur.fetchone()
-        if trip_row is None:
-            return {"success": False, "error": "TRIP_NOT_FOUND", "message": f"Trip not found: {trip_id}"}
-
-        await verify_trip_code(db, trip_id, verification_code)
-
-        if clean_key is not None:
-            async with db.execute(
-                "SELECT payment_id, trip_id, hold_id, amount_paise, payment_method, status, idempotency_key, created_at "
-                "FROM payments WHERE idempotency_key = ?",
-                (clean_key,),
-            ) as cur:
-                existing_pay = await cur.fetchone()
-            if existing_pay is not None:
-                if existing_pay["trip_id"] != trip_id or existing_pay["hold_id"] != hold_id:
-                    raise IdempotencyConflictError(
-                        "Payment idempotency_key reused for a different trip or hold"
-                    )
-                cached_amount = int(existing_pay["amount_paise"])
-                cached_status = str(existing_pay["status"])
-                cached_payload: dict[str, Any] = {
-                    "success": cached_status == "SUCCEEDED",
-                    "idempotent_replay": True,
-                    "payment_id": existing_pay["payment_id"],
-                    "trip_id": existing_pay["trip_id"],
-                    "hold_id": existing_pay["hold_id"],
-                    "amount_paise": cached_amount,
-                    "amount_rupees": format_rupees_decimal(cached_amount),
-                    "payment_method": existing_pay["payment_method"],
-                    "status": cached_status,
-                    "idempotency_key": existing_pay["idempotency_key"],
-                    "created_at": existing_pay["created_at"],
-                }
-                if cached_status == "DECLINED":
-                    cached_payload["error"] = "DECLINED_INSUFFICIENT_FUNDS"
-                    cached_payload["message"] = (
-                        "Payment was declined due to insufficient funds. "
-                        "Try another payment method or select a lower-cost option."
-                    )
-                elif cached_status == "FAILED":
-                    cached_payload["error"] = "PAYMENT_TIMEOUT"
-                    cached_payload["message"] = (
-                        "Simulated payment gateway timeout. Retry with a fresh attempt."
-                    )
-                else:
-                    cached_payload["message"] = "Payment authorized. Call commit_hold to finalize booking."
-                return cached_payload
-
-        err, amount_paise, _ = await _validate_hold_for_payment(db, trip_id, hold_id)
-        if err is not None or amount_paise is None:
-            return err  # type: ignore[return-value]
-
-        if method_norm not in VALID_PAYMENT_METHODS:
-            return {
-                "success": False,
-                "error": "INVALID_PAYMENT_METHOD",
-                "message": f"payment_method must be one of {', '.join(VALID_PAYMENT_METHODS)}.",
-            }
-
-        if scenario_norm not in VALID_PAYMENT_SCENARIOS:
-            return {
-                "success": False,
-                "error": "INVALID_SCENARIO",
-                "message": f"scenario must be one of {', '.join(VALID_PAYMENT_SCENARIOS)}.",
-            }
-
-        payment_id = f"PAY-{uuid.uuid4().hex[:12].upper()}"
-        if scenario_norm == "SUCCESS":
-            status_val = "SUCCEEDED"
-        elif scenario_norm == "DECLINED_INSUFFICIENT_FUNDS":
-            status_val = "DECLINED"
-        else:
-            status_val = "FAILED"
-
-        await db.execute(
-            "INSERT INTO payments "
-            "(payment_id, trip_id, hold_id, amount_paise, payment_method, status, idempotency_key, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                payment_id,
-                trip_id,
-                hold_id,
-                amount_paise,
-                method_norm,
-                status_val,
-                clean_key,
-                now_iso,
-            ),
-        )
-
-    if status_val == "SUCCEEDED":
-        return {
-            "success": True,
-            "payment_id": payment_id,
-            "trip_id": trip_id,
-            "hold_id": hold_id,
-            "amount_paise": amount_paise,
-            "amount_rupees": format_rupees_decimal(amount_paise),
-            "payment_method": method_norm,
-            "status": "SUCCEEDED",
-            "idempotency_key": clean_key,
-            "created_at": now_iso,
-            "message": "Payment authorized. Call commit_hold to finalize booking and issue PNR.",
-        }
-    if status_val == "DECLINED":
-        return {
-            "success": False,
-            "error": "DECLINED_INSUFFICIENT_FUNDS",
-            "payment_id": payment_id,
-            "trip_id": trip_id,
-            "hold_id": hold_id,
-            "amount_paise": amount_paise,
-            "amount_rupees": format_rupees_decimal(amount_paise),
-            "payment_method": method_norm,
-            "status": "DECLINED",
-            "idempotency_key": clean_key,
-            "created_at": now_iso,
-            "message": (
-                "Payment was declined due to insufficient funds. Hold remains intact; "
-                "ask the customer to try another payment method or pick a lower-cost option."
-            ),
-        }
-    return {
-        "success": False,
-        "error": "PAYMENT_TIMEOUT",
-        "payment_id": payment_id,
-        "trip_id": trip_id,
-        "hold_id": hold_id,
-        "amount_paise": amount_paise,
-        "amount_rupees": format_rupees_decimal(amount_paise),
-        "payment_method": method_norm,
-        "status": "FAILED",
-        "idempotency_key": clean_key,
-        "created_at": now_iso,
-        "message": (
-            "Simulated payment gateway timeout. Hold remains intact; "
-            "retry payment with a new attempt or another payment method."
-        ),
-    }
 
 
 async def initiate_payment(

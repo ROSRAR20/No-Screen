@@ -16,7 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from backend import emailer
 from backend.db import init_db
 from backend.group import _fetch_travelers
-from backend.ledger import LedgerError
+from backend.ledger import LedgerError, submit_oob_payment
 from backend.mcp_server import (
     AppContext,
     _raise_tool_error,
@@ -27,12 +27,12 @@ from backend.mcp_server import (
     create_trip,
     get_itinerary_and_ledger,
     hold_option,
+    initiate_payment,
     prepare_confirmation_email,
     preview_itinerary_change,
     record_rejection_note,
     send_confirmation_email,
     set_item_participants,
-    simulate_payment,
 )
 from voice.agent import _redact_transcript_pii
 
@@ -96,7 +96,8 @@ async def test_cross_trip_isolation_holds_itinerary_and_travelers(tmp_path):
         )
         assert held["itinerary_version"] == 2
 
-        await simulate_payment(ctx, "trip-a", "item-a1", "UPI", "SUCCESS", "k-pay-a1")
+        pay_a1 = await initiate_payment(ctx, "trip-a", "item-a1", idempotency_key="k-pay-a1")
+        await submit_oob_payment(db, pay_a1["payment_intent_id"], pin="1234", payment_method="UPI")
         committed = await commit_hold(
             ctx,
             trip_id="trip-a",
@@ -310,7 +311,8 @@ async def test_safe_logging_and_ephemeral_token_secret(tmp_path, caplog):
             idempotency_key="k-hold-log",
             expected_version=1,
         )
-        await simulate_payment(ctx, "trip-log-1", "item-log-1", "UPI", "SUCCESS", "k-pay-log")
+        pay_log = await initiate_payment(ctx, "trip-log-1", "item-log-1", idempotency_key="k-pay-log")
+        await submit_oob_payment(db, pay_log["payment_intent_id"], pin="1234", payment_method="UPI")
         await commit_hold(ctx, "trip-log-1", "item-log-1", "k-commit-log", 2)
         prep = await prepare_confirmation_email(ctx, "trip-log-1", "priya.confidential@gmail.com")
 
