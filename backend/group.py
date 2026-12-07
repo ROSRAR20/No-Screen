@@ -286,7 +286,7 @@ async def set_item_participants(
 async def compute_group_split(
     db: aiosqlite.Connection,
     trip_id: str,
-    redistribute_cap_overflow: bool = False,
+    redistribute_cap_overflow: bool = True,
 ) -> GroupSplitResult:
     """Compute exact per-traveler Hamilton splits matching net_committed_paise."""
     await _fetch_trip(db, trip_id)

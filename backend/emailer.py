@@ -860,7 +860,14 @@ async def send_confirmation_email(
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise LedgerError("idempotency_key must be a non-empty string")
     state = await get_itinerary_and_ledger(db, trip_id)
-    group_split = (await compute_group_split(db, trip_id)).model_dump()
+    try:
+        group_split = (
+            await compute_group_split(db, trip_id, redistribute_cap_overflow=True)
+        ).model_dump()
+    except LedgerError:
+        group_split = (
+            await compute_group_split(db, trip_id, redistribute_cap_overflow=False)
+        ).model_dump()
 
     subject, text_body, html_body = _build_receipt_bodies(
         trip_id=trip_id,

@@ -1001,7 +1001,7 @@ async def compute_group_split(
     redistribute_cap_overflow: Annotated[
         bool,
         Field(description="If True, cap any traveler exceeding max_personal_budget_paise and redistribute overflow across uncapped travelers using Hamilton's method."),
-    ] = False,
+    ] = True,
     verification_code: Annotated[str | None, Field(description="Trip-scoped verification passcode if configured on create_trip.")] = None,
 ) -> dict[str, Any]:
     """Compute per-traveler integer-paise Hamilton splits reconciled exactly against net_committed_paise."""

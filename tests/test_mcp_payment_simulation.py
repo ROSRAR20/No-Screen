@@ -576,3 +576,78 @@ async def test_initiate_payment_generates_unicode_qr_and_clean_url(mcp_ctx, monk
     assert isinstance(qr_text, str) and qr_text.strip() != ""
     assert any(block in qr_text for block in ("█", "▀", "▄"))
     assert "```" in res["assistant_instruction"]
+
+
+@pytest.mark.asyncio
+async def test_security_freeze_zero_pin_storage_no_list_trips_and_cross_trip_isolation(mcp_ctx):
+    """Verify no list_trips tool, cross-trip check/commit fails closed, and submitted PIN is never persisted in SQLite."""
+    from starlette.testclient import TestClient
+
+    ctx, db = mcp_ctx
+    tools = await mcp.list_tools()
+    tool_names = {t.name for t in tools}
+    assert "list_trips" not in tool_names
+
+    await create_trip(ctx, "trip-freeze-a", "Goa", 4_000_000, "init-freeze-a")
+    await create_trip(ctx, "trip-freeze-b", "Coorg", 4_000_000, "init-freeze-b")
+    hold_a = await hold_option(
+        ctx,
+        trip_id="trip-freeze-a",
+        item_id="hold-freeze-a",
+        category="HOTEL",
+        title="Freeze Villa A",
+        price_paise=950_000,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-12T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-freeze-a-key",
+        expected_version=1,
+    )
+    pay_a = await initiate_payment(
+        ctx,
+        trip_id="trip-freeze-a",
+        hold_id=hold_a["hold_id"],
+        idempotency_key="pay-freeze-a-key",
+    )
+    pid_a = pay_a["payment_intent_id"]
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    # Cross-trip check_payment_status and commit_hold must fail closed
+    cross_check = await check_payment_status(ctx, trip_id="trip-freeze-b", payment_intent_id=pid_a)
+    assert cross_check["success"] is False
+    assert cross_check["error"] == "PAYMENT_NOT_FOUND"
+
+    with pytest.raises(ToolError):
+        await commit_hold(
+            ctx,
+            trip_id="trip-freeze-b",
+            item_id=hold_a["hold_id"],
+            idempotency_key="cross-commit-b",
+            expected_version=1,
+        )
+
+    # Submit valid PIN via OOB web route and verify zero-PIN persistence across every SQLite table
+    client = TestClient(create_http_app())
+    submit_resp = client.post(
+        f"/pay/{pid_a}/submit",
+        data={"pin": "1234", "payment_method": "UPI"},
+    )
+    assert submit_resp.status_code == 200
+    assert "Payment Confirmed" in submit_resp.text
+    assert "SUCCEEDED" in submit_resp.text
+    assert "1234" not in submit_resp.text
+
+    cur = await db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    tables = [row[0] for row in await cur.fetchall()]
+    assert tables
+    for table_name in tables:
+        col_cur = await db.execute(f"PRAGMA table_info({table_name})")
+        cols = [row[1] for row in await col_cur.fetchall()]
+        for col in cols:
+            assert "pin" not in col.lower(), f"Column {table_name}.{col} must not store PIN"
+        row_cur = await db.execute(f"SELECT * FROM {table_name}")
+        for row in await row_cur.fetchall():
+            for cell in tuple(row):
+                assert "1234" not in str(cell), f"PIN leaked in table {table_name}"

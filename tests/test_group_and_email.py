@@ -551,3 +551,132 @@ async def test_add_travelers_preserves_existing_personal_budget_caps(db):
     assert by_id["t-riya"]["email"] == "riya.sharma@gmail.com"
     assert by_id["t-riya"]["max_personal_budget_paise"] == 900_000
     assert by_id["t-riya"]["preferences"] == {"required_amenities": ["veg_breakfast"]}
+
+
+@pytest.mark.asyncio
+async def test_brevo_receipt_uses_clamped_personal_cap_split_on_47535_trip(db, monkeypatch):
+    """Verify ₹47,535 trip across 3 travelers with Alden capped at ₹15,000 clamps split & Brevo receipts."""
+    import json
+    import urllib.error
+    import backend.emailer as emailer_mod
+    from backend.mcp_server import create_trip as mcp_create_trip, hold_option as mcp_hold_option
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-47535", "Goa", 6_000_000, "init-47535")
+
+    await mcp_add_travelers(
+        ctx,
+        trip_id="trip-47535",
+        travelers=[
+            {
+                "traveler_id": "t-alden",
+                "name": "Alden",
+                "email": "alden@gmail.com",
+                "split_weight": 1,
+                "personal_budget_cap_paise": 1_500_000,
+            },
+            {
+                "traveler_id": "t-dikshit",
+                "name": "Dikshit",
+                "email": "dikshit@gmail.com",
+                "split_weight": 1,
+            },
+            {
+                "traveler_id": "t-vachan",
+                "name": "Vachan",
+                "email": "vachan@gmail.com",
+                "split_weight": 1,
+            },
+        ],
+    )
+
+    hold = await mcp_hold_option(
+        ctx,
+        trip_id="trip-47535",
+        item_id="pkg-47535",
+        category="HOTEL",
+        title="Goa Beach Villa Bundle",
+        price_paise=4_753_500,
+        cancel_fee_bps=0,
+        start_iso="2026-12-10T14:00:00+05:30",
+        end_iso="2026-12-13T11:00:00+05:30",
+        ttl_seconds=300,
+        idempotency_key="hold-47535",
+        expected_version=1,
+    )
+    pay = await mcp_initiate_payment(ctx, trip_id="trip-47535", hold_id=hold["hold_id"], idempotency_key="pay-47535")
+    await submit_oob_payment(db, pay["payment_intent_id"], pin="1234", payment_method="UPI")
+    await mcp_commit_hold(ctx, trip_id="trip-47535", item_id=hold["hold_id"], idempotency_key="commit-47535", expected_version=2)
+
+    # Default compute_group_split call must automatically enforce cap clamping
+    split_dict = await mcp_compute_group_split(ctx, trip_id="trip-47535")
+    assert split_dict["total_reconciled_paise"] == 4_753_500
+    owed = {t["name"]: t["owed_paise"] for t in split_dict["travelers"]}
+    assert owed == {
+        "Alden": 1_500_000,
+        "Dikshit": 1_626_750,
+        "Vachan": 1_626_750,
+    }
+    assert sum(owed.values()) == 4_753_500
+
+    # Mock Brevo REST API dispatch & inspect actual textContent/htmlContent sent
+    captured_payloads = []
+    secret_key = "xkeysib-test-secret-key-99999"
+    monkeypatch.setenv("BREVO_API_KEY", secret_key)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("GMAIL_ADDRESS", raising=False)
+    monkeypatch.delenv("GMAIL_APP_PASSWORD", raising=False)
+
+    def fake_dispatch_brevo(url, body_bytes, headers):
+        captured_payloads.append(json.loads(body_bytes.decode("utf-8")))
+        return 201, json.dumps({"messageId": "<brevo-47535@brevo.test>"}).encode("utf-8")
+
+    monkeypatch.setattr(emailer_mod, "_dispatch_brevo_sync", fake_dispatch_brevo)
+
+    prep = await mcp_prepare_confirmation_email(
+        ctx,
+        trip_id="trip-47535",
+        recipient_emails=["alden@gmail.com", "dikshit@gmail.com", "vachan@gmail.com"],
+    )
+    sent = await mcp_send_confirmation_email(
+        ctx,
+        trip_id="trip-47535",
+        confirmation_token=prep["confirmation_token"],
+        idempotency_key="rcpt-47535-brevo",
+    )
+    assert sent["delivery_status"] == "SENT"
+    assert len(captured_payloads) == 1
+    brevo_payload = captured_payloads[0]
+    assert "₹15,000" in brevo_payload["textContent"]
+    assert "₹16,267.50" in brevo_payload["textContent"]
+    assert "₹15,845" not in brevo_payload["textContent"]
+    assert "₹15,000" in brevo_payload["htmlContent"]
+    assert "₹16,267.50" in brevo_payload["htmlContent"]
+    assert "₹15,845" not in brevo_payload["htmlContent"]
+
+    # Also verify RENDERED_IN_SESSION fallback redacts BREVO_API_KEY + local paths and renders clamped amounts
+    def failing_dispatch_brevo(url, body_bytes, headers):
+        raise urllib.error.URLError(
+            f"Connection failed using {secret_key} at C:\\Users\\rosra\\No-screen\\secret.json"
+        )
+
+    monkeypatch.setattr(emailer_mod, "_dispatch_brevo_sync", failing_dispatch_brevo)
+    prep_fb = await mcp_prepare_confirmation_email(
+        ctx,
+        trip_id="trip-47535",
+        recipient_emails=["alden@gmail.com"],
+    )
+    fb_res = await mcp_send_confirmation_email(
+        ctx,
+        trip_id="trip-47535",
+        confirmation_token=prep_fb["confirmation_token"],
+        idempotency_key="rcpt-47535-fallback",
+    )
+    assert fb_res["delivery_status"] == "RENDERED_IN_SESSION"
+    fb_serialized = json.dumps(fb_res)
+    assert secret_key not in fb_serialized
+    assert "Users\\\\rosra" not in fb_serialized
+    assert "Users\\rosra" not in fb_res.get("error", "")
+    assert "₹15,000" in fb_res["rendered_receipt"]
+    assert "₹16,267.50" in fb_res["rendered_receipt"]
+    assert "₹15,845" not in fb_res["rendered_receipt"]
