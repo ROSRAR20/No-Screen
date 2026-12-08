@@ -308,6 +308,7 @@ async def search_top_three_options(
             travelers_count=travelers_count,
             prefer_nonstop=prefer_nonstop,
             time_window=time_window,
+            allow_over_budget_fallback=True,
         )
         payload = result.model_dump()
         cat_norm = normalize_category(category)

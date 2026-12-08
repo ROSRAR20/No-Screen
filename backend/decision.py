@@ -53,6 +53,8 @@ class RankedOption(BaseModel):
     tradeoff_vs_cheapest: str
     spoken_summary: str
     time_window: str | None = None
+    within_budget: bool = True
+    budget_shortfall_paise: int = 0
 
 
 class RuleOfThreeResult(BaseModel):
@@ -63,6 +65,8 @@ class RuleOfThreeResult(BaseModel):
     exact_time_match: bool = True
     fallback_reason: str | None = None
     alternative_modes_in_window: list[str] = Field(default_factory=list)
+    budget_exceeded: bool = False
+    budget_warning: str | None = None
 
 
 def _format_rupees(paise: int) -> str:
@@ -381,6 +385,7 @@ async def search_top_three_options(
     travelers_count: int = 1,
     prefer_nonstop: bool = False,
     time_window: str | None = None,
+    allow_over_budget_fallback: bool = False,
 ) -> RuleOfThreeResult:
     """Filter catalog options by budget, rejection notes, overlap, and time_window, then return Rule-of-Three."""
     cat = normalize_category(category)
@@ -429,6 +434,7 @@ async def search_top_three_options(
     dropped_summary: list[str] = []
 
     # Step A: Budget ceiling (overall available + optional category cap)
+    all_priced: list[dict[str, Any]] = []
     within_budget: list[dict[str, Any]] = []
     budget_dropped_prices: list[int] = []
     category_cap_dropped = 0
@@ -436,7 +442,11 @@ async def search_top_three_options(
         opt = dict(raw)
         total_price = _compute_total_price_paise(opt, cat, nights, travelers_count)
         opt["_total_price_paise"] = total_price
-        if total_price <= effective_cap_paise:
+        in_cap = total_price <= effective_cap_paise
+        opt["_within_budget"] = in_cap
+        opt["_budget_shortfall_paise"] = max(0, total_price - effective_cap_paise)
+        all_priced.append(opt)
+        if in_cap:
             within_budget.append(opt)
         else:
             budget_dropped_prices.append(total_price)
@@ -453,10 +463,23 @@ async def search_top_three_options(
             f"{category_cap_dropped} options dropped: exceeded {cat} category budget cap of {_format_rupees(category_cap_paise)}"
         )
 
+    budget_exceeded = False
+    budget_warning: str | None = None
+    if not within_budget and all_priced and allow_over_budget_fallback:
+        budget_exceeded = True
+        min_shortfall = min(o["_budget_shortfall_paise"] for o in all_priced)
+        budget_warning = (
+            f"All {cat} options exceed remaining cap of {_format_rupees(effective_cap_paise)} "
+            f"for {travelers_count} traveler(s) (minimum shortfall {_format_rupees(min_shortfall)}); "
+            "showing lowest-cost options flagged over budget."
+        )
+        survivors = list(all_priced)
+    else:
+        survivors = list(within_budget)
+
     # Step B: Persistent Rejection Notes
     notes = await get_rejection_notes(db, trip_id, cat)
     honored_notes: list[str] = []
-    survivors = list(within_budget)
 
     for note in notes:
         honored_notes.append(note["raw_quote"])
@@ -649,6 +672,8 @@ async def search_top_three_options(
             tradeoff_vs_cheapest=_build_tradeoff(opt, cheapest_opt, cat),
             spoken_summary=_build_spoken_summary(opt, arch, cat, option_num=idx),
             time_window=opt.get("time_window"),
+            within_budget=bool(opt.get("_within_budget", True)),
+            budget_shortfall_paise=int(opt.get("_budget_shortfall_paise", 0)),
         )
         for idx, (arch, opt) in enumerate(picked, start=1)
     ]
@@ -661,4 +686,6 @@ async def search_top_three_options(
         exact_time_match=exact_time_match,
         fallback_reason=fallback_reason,
         alternative_modes_in_window=alternative_modes_in_window,
+        budget_exceeded=budget_exceeded,
+        budget_warning=budget_warning,
     )

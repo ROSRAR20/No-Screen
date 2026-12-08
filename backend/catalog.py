@@ -79,20 +79,38 @@ def classify_time_window(departure_hour: float) -> str:
     return "late_night"
 
 
-def normalize_time_window(time_window: str | None) -> str | None:
-    """Normalize time window aliases like 'morning', 'late night', 'night' into canonical keys."""
-    if time_window is None:
+_TIME_WINDOW_ALIASES: dict[str, str] = {
+    "morning": "morning",
+    "early_morning": "morning",
+    "dawn": "morning",
+    "am": "morning",
+    "afternoon": "afternoon",
+    "midday": "afternoon",
+    "noon": "afternoon",
+    "mid_day": "afternoon",
+    "evening": "evening",
+    "sunset": "evening",
+    "dusk": "evening",
+    "pm": "evening",
+    "late_night": "late_night",
+    "latenight": "late_night",
+    "night": "late_night",
+    "overnight": "late_night",
+    "midnight": "late_night",
+    "red_eye": "late_night",
+}
+
+
+def normalize_time_window(value: str | None) -> str | None:
+    """Safely normalize LLM time-window synonyms into canonical keys; unknown values return None."""
+    if value is None:
         return None
-    cleaned = re.sub(r"[\s\-]+", "_", time_window.strip().lower())
+    if not isinstance(value, str):
+        value = str(value)
+    cleaned = re.sub(r"[\s\-]+", "_", value.strip().lower()).strip("_")
     if not cleaned:
         return None
-    if cleaned in ("night", "red_eye", "latenight"):
-        cleaned = "late_night"
-    if cleaned not in TIME_WINDOWS:
-        raise ValueError(
-            f"Unsupported time_window {time_window!r}. Must be one of {', '.join(TIME_WINDOWS)}."
-        )
-    return cleaned
+    return _TIME_WINDOW_ALIASES.get(cleaned)
 
 
 def alternative_modes_for_window(category: str, time_window: str) -> list[str]:
@@ -107,6 +125,8 @@ def alternative_modes_for_window(category: str, time_window: str) -> list[str]:
 
 def distance_to_time_window_hours(departure_hour: float, time_window: str) -> float:
     """Circular distance in hours from departure_hour to the target [start, end) window."""
+    if time_window not in TIME_WINDOW_BOUNDS:
+        return 0.0
     if classify_time_window(departure_hour) == time_window:
         return 0.0
     hr = float(departure_hour) % 24.0

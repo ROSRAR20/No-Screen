@@ -736,3 +736,89 @@ async def test_blr_goa_dec12_evening_returns_exact_evening_flights(db):
         dep_hh = datetime.strptime(opt["departure_time"], "%I:%M %p").hour
         assert 17 <= dep_hh <= 21
         assert opt["option_id"].endswith(("AI-840", "6E-745", "6E-990", "6E-812", "AI-944", "QP-540"))
+
+
+@pytest.mark.asyncio
+async def test_blr_goa_dec13_early_morning_synonyms_4_travelers_and_budget_fallback(db):
+    """Reproduce BLR->Goa Dec 13 with 4 travelers & 'early_morning'/'early morning' synonyms plus over-budget fallback."""
+    from types import SimpleNamespace
+    from backend.catalog import normalize_time_window
+    from backend.mcp_server import (
+        AppContext,
+        add_travelers as mcp_add_travelers,
+        create_trip as mcp_create_trip,
+        search_top_three_options as mcp_search_top_three_options,
+    )
+
+    assert normalize_time_window("early_morning") == "morning"
+    assert normalize_time_window("early morning") == "morning"
+    assert normalize_time_window("dawn") == "morning"
+    assert normalize_time_window("am") == "morning"
+    assert normalize_time_window("midday") == "afternoon"
+    assert normalize_time_window("noon") == "afternoon"
+    assert normalize_time_window("mid_day") == "afternoon"
+    assert normalize_time_window("sunset") == "evening"
+    assert normalize_time_window("dusk") == "evening"
+    assert normalize_time_window("pm") == "evening"
+    assert normalize_time_window("night") == "late_night"
+    assert normalize_time_window("overnight") == "late_night"
+    assert normalize_time_window("midnight") == "late_night"
+    assert normalize_time_window("red_eye") == "late_night"
+    assert normalize_time_window("late night") == "late_night"
+    assert normalize_time_window("whenever_you_feel_like") is None
+    assert normalize_time_window("   ") is None
+    assert normalize_time_window(None) is None
+
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=AppContext(db=db)))
+    await mcp_create_trip(ctx, "trip-early-goa", "Goa", 6_000_000, "init-early-goa")
+    await mcp_add_travelers(
+        ctx,
+        trip_id="trip-early-goa",
+        travelers=[
+            {"name": "Alden", "email": "alden@gmail.com", "personal_budget_cap_paise": 1_000_000},
+            {"name": "Dikshit", "email": "dikshit@gmail.com"},
+            {"name": "Vachan", "email": "vachan@gmail.com"},
+            {"name": "Riya", "email": "riya@gmail.com"},
+        ],
+    )
+
+    for tw in ("early_morning", "early morning", "morning", "invalid_synonym", None):
+        res = await mcp_search_top_three_options(
+            ctx,
+            trip_id="trip-early-goa",
+            category="FLIGHT",
+            destination="Goa",
+            origin="Bengaluru",
+            start_iso="2026-12-13T00:00:00+05:30",
+            end_iso="2026-12-13T23:59:00+05:30",
+            travelers_count=4,
+            time_window=tw,
+        )
+        assert res["exact_time_match"] is True
+        assert len(res["options"]) == 3
+        for opt in res["options"]:
+            assert opt["origin_airport_code"] == "BLR"
+            assert opt["destination_airport_code"] in ("GOI", "GOX")
+            assert ":2026-12-13:" in opt["item_id"]
+            if tw in ("early_morning", "early morning", "morning"):
+                assert opt["time_window"] == "morning"
+
+    # Tight budget (all options for 4 travelers exceed ₹5,000 budget) returns flagged options without raising
+    await mcp_create_trip(ctx, "trip-tight-4", "Goa", 500_000, "init-tight-4")
+    over_res = await mcp_search_top_three_options(
+        ctx,
+        trip_id="trip-tight-4",
+        category="FLIGHT",
+        destination="Goa",
+        origin="BLR",
+        start_iso="2026-12-13T00:00:00+05:30",
+        end_iso="2026-12-13T23:59:00+05:30",
+        travelers_count=4,
+        time_window="early_morning",
+    )
+    assert over_res["budget_exceeded"] is True
+    assert over_res["budget_warning"]
+    assert len(over_res["options"]) == 3
+    for opt in over_res["options"]:
+        assert opt["within_budget"] is False
+        assert opt["budget_shortfall_paise"] > 0
